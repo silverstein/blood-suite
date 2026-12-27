@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <title>ClaimCheck WASM v0.2 - Zero-PHI X12 837P/837I/835/271 Scrubber &amp; Simulator</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --border: #252f42;
+      --border-hi: #3b4b68;
+      --text: #eef2f8;
+      --muted: #8b98b0;
+      --accent: #5b8cff;
+      --accent-bg: rgba(91, 140, 255, 0.14);
+      --ok: #22c55e;
+      --ok-bg: rgba(34, 197, 94, 0.13);
+      --bad: #ef4444;
+      --bad-bg: rgba(239, 68, 68, 0.13);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.13);
+      --purple: #a78bfa;
+      --purple-bg: rgba(167, 139, 250, 0.14);
+      --radius: 14px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { -webkit-tap-highlight-color: transparent; background: var(--bg); overscroll-behavior-y: contain; }
+    body {
+      margin: 0; min-height: 100dvh;
+      background: radial-gradient(1100px 520px at 88% -10%, rgba(34, 197, 94, 0.10), transparent 60%), var(--bg);
+      color: var(--text); font: 14px/1.55 var(--sans);
+      padding: calc(18px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+
+    .topbar {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+      padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
+    }
+    .brand { display: flex; flex-direction: column; gap: 5px; }
+    .brand-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    h1 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 13px; max-width: 720px; }
+    .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 999px; font-size: 11px; font-weight: 600; user-select: none; white-space: nowrap;
+    }
+    .pill.ok { background: var(--ok-bg); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.3); }
+    .pill.info { background: var(--accent-bg); color: #a5c0ff; border: 1px solid rgba(91, 140, 255, 0.3); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+
+    .presets { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .presets-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+    button {
+      appearance: none; -webkit-appearance: none;
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 14px; font: 600 13px/1.2 var(--sans);
+      cursor: pointer; touch-action: manipulation; user-select: none;
+      transition: transform 0.08s ease, background 0.12s ease, border-color 0.12s ease;
+    }
+    button:active { transform: scale(0.975); background: var(--surface-2); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:active { filter: brightness(0.92); }
+    button.chip { padding: 7px 12px; font-size: 12px; border-radius: 999px; }
+    button.chip.active { background: var(--accent-bg); border-color: rgba(91,140,255,0.55); color: #bfdbfe; }
+    @media (hover: hover) and (pointer: fine) {
+      button:hover { border-color: var(--border-hi); background: var(--surface-2); }
+      button.primary:hover { filter: brightness(1.08); background: var(--accent); border-color: var(--accent); }
+      .file-btn:hover { border-color: var(--border-hi); color: var(--text); }
+    }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 14px; display: flex; flex-direction: column; gap: 10px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .card.dragover { border-color: var(--accent); background: rgba(91, 140, 255, 0.08); }
+    .drop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .drop-title { font-size: 12px; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); }
+    .file-btn {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 12px; font-weight: 600; color: var(--muted);
+      border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px;
+      cursor: pointer; touch-action: manipulation; user-select: none;
+    }
+    .file-btn input { display: none; }
+    textarea {
+      width: 100%; height: 200px; background: #0c1018; color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px;
+      font: 12.5px/1.48 var(--mono); resize: vertical; outline: none;
+    }
+    textarea:focus { border-color: var(--accent); }
+    @media (pointer: coarse) { textarea { font-size: 16px; height: 165px; } }
+
+    .mode-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 14px 0; }
+    .seg { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 11px; padding: 3px; gap: 3px; }
+    .seg button { border: none; border-radius: 8px; padding: 8px 14px; background: transparent; color: var(--muted); }
+    .seg button.active { background: var(--accent); color: #fff; }
+
+    .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 14px; }
+    @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 11px 13px; }
+    .kpi-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .kpi-val { font-size: 19px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .kpi-val.ok { color: var(--ok); }
+    .kpi-val.bad { color: var(--bad); }
+
+    .result-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+    .result-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 11px 14px; border-radius: 10px; font-weight: 600; margin-bottom: 12px;
+    }
+    .result-banner.ok { background: var(--ok-bg); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.3); }
+    .result-banner.bad { background: var(--bad-bg); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.3); }
+
+    .sec-title { font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); margin: 14px 0 8px; }
+    .finding-list { display: flex; flex-direction: column; gap: 8px; }
+    .finding {
+      background: #0c1018; border: 1px solid var(--border); border-left: 3px solid var(--bad);
+      border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .finding.warn { border-left-color: var(--warn); }
+    .finding.denial { border-left-color: var(--purple); }
+    .finding.benefit { border-left-color: var(--ok); }
+    .finding-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+    .tag { padding: 2px 7px; border-radius: 6px; font: 700 11px/1.2 var(--mono); background: var(--bad-bg); color: #fca5a5; }
+    .tag.warn { background: var(--warn-bg); color: #fcd34d; }
+    .tag.claim { background: var(--accent-bg); color: #bfdbfe; }
+    .tag.ok { background: var(--ok-bg); color: #86efac; }
+    .tag.purple { background: var(--purple-bg); color: #ddd6fe; }
+    .finding-msg { font: 12.5px/1.45 var(--mono); color: var(--text); word-break: break-word; }
+    .action-line { font-size: 12.5px; color: #93c5fd; margin-top: 2px; }
+    .remark-line { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+
+    .ben-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    @media (max-width: 720px) { .ben-grid { grid-template-columns: 1fr; } }
+
+    .sim-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 12px 0 8px; align-items: center; }
+    pre {
+      margin: 0; padding: 12px; background: #0c1018; border: 1px solid var(--border);
+      border-radius: 10px; overflow-x: auto; font: 12px/1.5 var(--mono); color: #cbd5e1;
+      -webkit-overflow-scrolling: touch;
+    }
+    .footer {
+      margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      color: var(--muted); font-size: 12px;
+    }
+    .footer strong { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-row">
+          <h1>ClaimCheck WASM <span style="font-size:13px;color:var(--muted);font-weight:600;">v0.2</span></h1>
+          <span class="pill info" id="wasmMeta">Blood wasm32 &bull; Loading...</span>
+        </div>
+        <div class="sub">Zero-PHI Healthcare X12 (<code>837P</code>, <code>837I UB-04</code>, <code>835</code> w/ plain-English CARC/RARC denial translator, and <code>270/271</code> eligibility decoder). 56 Medicare NCCI edits + 45+ MUE limits + deterministic <code>999/277CA/835</code> simulator.</div>
+      </div>
+      <div class="pills">
+        <span class="pill ok"><span class="dot"></span>Zero PHI Upload &bull; No BAA</span>
+      </div>
+    </header>
+
+    <div class="presets">
+      <span class="presets-label">Try sample:</span>
+      <button class="chip active" id="sMixed">Mixed 837P (3 Errors)</button>
+      <button class="chip" id="sInst">Institutional 837I (UB-04)</button>
+      <button class="chip" id="sRemit">835 Remit + CARC/RARC Decode</button>
+      <button class="chip" id="sElig">271 Eligibility Benefits</button>
+      <button class="chip" id="sBad835">Unbalanced 835 ($0.01 Drift)</button>
+    </div>
+
+    <section class="card" id="x12Card">
+      <div class="drop-head">
+        <span class="drop-title">Raw ANSI X12 Interchange (837P, 837I, 835, 270, or 271)</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span style="color:var(--muted);font-size:12px;" id="fileStatus">Drop any X12 file or paste</span>
+          <label class="file-btn">Choose File<input type="file" id="x12File" accept=".837,.835,.270,.271,.edi,.x12,.txt" /></label>
+        </div>
+      </div>
+      <textarea id="x12" spellcheck="false" autocapitalize="none" autocorrect="off" placeholder="Drop an 837P, 837I, 835, 270, or 271 file here..."></textarea>
+    </section>
+
+    <div class="mode-bar">
+      <div class="seg">
+        <button class="active" id="modeScrub">Scrub / Decode X12</button>
+        <button id="modeSim">Simulate 837 &rarr; 999 / 277CA / 835</button>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="primary" id="runBtn">Run Now</button>
+        <button id="dl835Btn" style="display:none;">Download .835</button>
+      </div>
+    </div>
+
+    <section class="kpis">
+      <div class="kpi"><div class="kpi-label">Verdict</div><div class="kpi-val" id="kStatus">--</div></div>
+      <div class="kpi"><div class="kpi-label">Transaction</div><div class="kpi-val" id="kType">--</div></div>
+      <div class="kpi"><div class="kpi-label">Claims / Items</div><div class="kpi-val" id="kClaims">0</div></div>
+      <div class="kpi"><div class="kpi-label">Billed / Paid</div><div class="kpi-val" id="kMoney">$0.00</div></div>
+      <div class="kpi"><div class="kpi-label">WASM Time</div><div class="kpi-val" id="kTime">--</div></div>
+    </section>
+
+    <section class="result-box" id="out">Loading freestanding Blood WebAssembly module...</section>
+
+    <footer class="footer">
+      <div><strong>Engine:</strong> Pure Blood <code>wasm32-unknown-unknown</code> &bull; Zero host imports &bull; Zero ASC X12 copyrighted TR3 tables</div>
+      <div>Exact integer-cent arithmetic &bull; 56 Medicare NCCI PTP edits &bull; 45+ MUE limits &bull; Plain-English CARC/RARC</div>
+    </footer>
+  </div>
+
+  <script type="module">
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const x12El = document.getElementById('x12');
+    const outEl = document.getElementById('out');
+    const metaEl = document.getElementById('wasmMeta');
+    const fileStatus = document.getElementById('fileStatus');
+    const dl835Btn = document.getElementById('dl835Btn');
+
+    const resp = await fetch('./claimcheck_scrubber.wasm');
+    const wasmBytes = await resp.arrayBuffer();
+    const mod = await WebAssembly.compile(wasmBytes);
+    const imports = WebAssembly.Module.imports(mod);
+    const inst = await WebAssembly.instantiate(mod, {});
+    const ex = inst.exports;
+    metaEl.textContent = `Blood wasm32 • ${(wasmBytes.byteLength / 1024).toFixed(1)} KB raw • ${imports.length} imports`;
+
+    let mode = 'scrub';
+    let activeSimTab = '835';
+    let lastSim = null;
+
+    const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+    function callWasm(fn, str) {
+      const t0 = performance.now();
+      const b = enc.encode(str);
+      const pIn = ex.blood_alloc(Math.max(1, b.length), 16);
+      const cap = 262144, pOut = ex.blood_alloc(cap, 16);
+      new Uint8Array(ex.memory.buffer, pIn, b.length).set(b);
+      const n = ex[fn](pIn, b.length, pOut, cap);
+      const res = JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, pOut, n)));
+      ex.blood_free(pIn, Math.max(1, b.length));
+      ex.blood_free(pOut, cap);
+      return { res, ms: (performance.now() - t0).toFixed(2) };
+    }
+
+    function renderSim() {
+      const { res, ms } = callWasm('claimcheck_wasm_simulate', x12El.value);
+      lastSim = res;
+      dl835Btn.style.display = 'inline-block';
+
+      const kStatus = document.getElementById('kStatus');
+      kStatus.textContent = res.remit_835_balanced ? 'BALANCED' : 'ERROR';
+      kStatus.className = 'kpi-val ' + (res.remit_835_balanced ? 'ok' : 'bad');
+      document.getElementById('kType').textContent = '837->835';
+      document.getElementById('kClaims').textContent = `${res.claims_accepted} ok / ${res.claims_rejected} rej`;
+      document.getElementById('kMoney').textContent = `$${res.total_paid}`;
+      document.getElementById('kTime').textContent = `${ms} ms`;
+
+      const payload = activeSimTab === '835' ? res.x12_835 : (activeSimTab === '277' ? res.x12_277ca : res.x12_999);
+      outEl.innerHTML = `
+        <div class="result-banner ok">
+          <span>999=${res.accepted_999 ? 'ACCEPTED' : 'REJECTED'} &bull; ${res.claims_accepted} paid, ${res.claims_rejected} denied &bull; Emitted 835 SNIP-3 self-check: ${res.remit_835_balanced ? 'PASS' : 'FAIL'}</span>
+          <span>Billed $${esc(res.total_billed)} &rarr; Paid $${esc(res.total_paid)}</span>
+        </div>
+        <div class="sim-tabs">
+          <button class="chip ${activeSimTab === '835' ? 'active' : ''}" data-sim="835">835 Remittance</button>
+          <button class="chip ${activeSimTab === '277' ? 'active' : ''}" data-sim="277">277CA Claim Ack</button>
+          <button class="chip ${activeSimTab === '999' ? 'active' : ''}" data-sim="999">999 Functional Ack</button>
+          <button class="chip" id="copySim">Copy X12</button>
+        </div>
+        <pre>${esc(payload)}</pre>
+      `;
+      for (const b of outEl.querySelectorAll('[data-sim]')) {
+        b.onclick = () => { activeSimTab = b.dataset.sim; renderSim(); };
+      }
+      document.getElementById('copySim').onclick = async () => {
+        await navigator.clipboard.writeText(payload);
+        fileStatus.textContent = `Copied ${activeSimTab} X12 to clipboard`;
+      };
+    }
+
+    function renderScrub() {
+      dl835Btn.style.display = 'none';
+      const { res, ms } = callWasm('claimcheck_wasm_scrub', x12El.value);
+      const kStatus = document.getElementById('kStatus');
+      kStatus.textContent = res.ok ? 'PASS' : 'REJECTED';
+      kStatus.className = 'kpi-val ' + (res.ok ? 'ok' : 'bad');
+      document.getElementById('kType').textContent = `X12 ${res.transaction_type}`;
+      document.getElementById('kClaims').textContent = res.claim_count;
+      const money = res.transaction_type === '271' || res.transaction_type === '270'
+        ? (res.eligibility ? `${res.eligibility.benefits.length} rules` : '--')
+        : (res.transaction_type === '835'
+            ? `$${(res.total_paid_cents / 100).toFixed(2)}`
+            : `$${(res.total_billed_cents / 100).toFixed(2)}`);
+      document.getElementById('kMoney').textContent = money;
+      document.getElementById('kTime').textContent = `${ms} ms`;
+
+      let html = res.ok
+        ? `<div class="result-banner ok"><span>PASS (${esc(res.transaction_type)}): All SNIP-3, NPI Luhn, ICD-10-CM, Revenue Code, and Medicare NCCI checks passed.</span><span>${ms} ms</span></div>`
+        : `<div class="result-banner bad"><span>REJECTED (${esc(res.transaction_type)}): ${res.error_count} error(s), ${res.warning_count} warning(s) caught locally</span><span>${ms} ms</span></div>`;
+
+      if (res.findings && res.findings.length > 0) {
+        html += `<div class="sec-title">Validation Findings (${res.findings.length})</div><div class="finding-list">` +
+          res.findings.map(f => {
+            const w = f.severity === 'WARN';
+            return `<div class="finding ${w ? 'warn' : ''}">
+              <div class="finding-top">
+                <span class="tag ${w ? 'warn' : ''}">${esc(f.severity)}</span>
+                <span class="tag">${esc(f.rule_id)}</span>
+                ${f.claim_id ? `<span class="tag claim">${esc(f.claim_id)}</span>` : ''}
+                <span style="color:var(--muted);">Segment #${f.segment_index}</span>
+              </div>
+              <div class="finding-msg">${esc(f.message)}</div>
+            </div>`;
+          }).join('') + `</div>`;
+      }
+
+      if (res.denials && res.denials.length > 0) {
+        html += `<div class="sec-title">Plain-English CARC / RARC Remittance Translation (${res.denials.length})</div><div class="finding-list">` +
+          res.denials.map(d => `
+            <div class="finding denial">
+              <div class="finding-top">
+                <span class="tag purple">${esc(d.group)}-${esc(d.code)}</span>
+                <span class="tag claim">${esc(d.claim_id)}</span>
+                <span class="tag ok">${esc(d.amount)}</span>
+                <span style="color:var(--muted);">${esc(d.group_meaning)}</span>
+              </div>
+              <div class="finding-msg">${esc(d.explanation)}</div>
+              <div class="action-line"><strong>Next action:</strong> ${esc(d.action)}</div>
+              ${d.remarks && d.remarks.length ? d.remarks.map(r => `<div class="remark-line">&bull; ${esc(r)}</div>`).join('') : ''}
+            </div>`).join('') + `</div>`;
+      }
+
+      if (res.eligibility) {
+        const el = res.eligibility;
+        html += `<div class="sec-title">Decoded ${esc(el.kind)} Eligibility &amp; Benefits</div>
+          <div style="color:var(--muted);font-size:13px;margin-bottom:10px;">
+            <strong style="color:var(--text);">Payer:</strong> ${esc(el.payer_name || 'N/A')} &nbsp;&bull;&nbsp;
+            <strong style="color:var(--text);">Subscriber:</strong> ${esc(el.subscriber_name || 'N/A')} (${esc(el.subscriber_id || 'N/A')}) &nbsp;&bull;&nbsp;
+            <strong style="color:var(--text);">Provider NPI:</strong> ${esc(el.provider_npi || 'N/A')}
+          </div>
+          <div class="ben-grid">` +
+          el.benefits.map(b => `
+            <div class="finding benefit">
+              <div class="finding-top">
+                <span class="tag ok">${esc(b.category)}</span>
+                ${b.in_network ? `<span class="tag claim">${esc(b.in_network)}</span>` : ''}
+                ${b.coverage_level ? `<span class="tag purple">${esc(b.coverage_level)}</span>` : ''}
+              </div>
+              <div class="finding-msg">${esc(b.service_type)}${b.plan_description ? ' - ' + esc(b.plan_description) : ''}</div>
+              <div class="action-line">${esc([b.amount, b.percent, b.period].filter(Boolean).join(' • ') || 'Active plan coverage')}</div>
+            </div>`).join('') + `</div>`;
+      }
+
+      outEl.innerHTML = html;
+    }
+
+    function runActive() { if (mode === 'scrub') renderScrub(); else renderSim(); }
+    function setMode(m) {
+      mode = m;
+      document.getElementById('modeScrub').classList.toggle('active', m === 'scrub');
+      document.getElementById('modeSim').classList.toggle('active', m === 'sim');
+      runActive();
+    }
+    document.getElementById('modeScrub').onclick = () => setMode('scrub');
+    document.getElementById('modeSim').onclick = () => setMode('sim');
+    document.getElementById('runBtn').onclick = runActive;
+    dl835Btn.onclick = () => {
+      if (!lastSim) return;
+      const blob = new Blob([lastSim.x12_835], { type: 'text/plain' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'claimcheck-simulated.835';
+      a.click();
+    };
+
+    const card = document.getElementById('x12Card');
+    const fileInput = document.getElementById('x12File');
+    const loadFile = async (file) => {
+      if (!file) return;
+      const text = await file.text();
+      x12El.value = text;
+      fileStatus.textContent = `Loaded ${file.name} (${(text.length / 1024).toFixed(1)} KB, local only)`;
+      runActive();
+    };
+    fileInput.onchange = () => loadFile(fileInput.files[0]);
+    card.addEventListener('dragover', (e) => { e.preventDefault(); card.classList.add('dragover'); });
+    card.addEventListener('dragleave', () => card.classList.remove('dragover'));
+    card.addEventListener('drop', (e) => { e.preventDefault(); card.classList.remove('dragover'); loadFile(e.dataTransfer.files[0]); });
+
+    function setChip(id) {
+      for (const c of ['sMixed', 'sInst', 'sRemit', 'sElig', 'sBad835']) {
+        document.getElementById(c).classList.toggle('active', c === id);
+      }
+    }
+
+    document.getElementById('sMixed').onclick = () => {
+      setChip('sMixed');
+      x12El.value = [
+        "ISA*00*          *00*          *ZZ*CLINIC01       *ZZ*PAYER01        *261227*1030*^*00501*000000042*0*P*:~",
+        "GS*HC*CLINIC01*PAYER01*20261227*1030*42*X*005010X222A1~",
+        "ST*837*0001*005010X222A1~",
+        "BHT*0019*00*BATCH42*20261227*1030*CH~",
+        "NM1*85*2*ACME PRIMARY CARE*****XX*1234567893~",
+        "CLM*CLM-CLEAN-01*250.00***11:B:1*Y*A*Y*I~",
+        "HI*ABK:I10*ABF:E119~",
+        "SV1*HC:99214*175.00*UN*1***1~",
+        "SV1*HC:93000*75.00*UN*1***1:2~",
+        "NM1*85*2*BAD BILLING LAB*****XX*1234567890~",
+        "CLM*CLM-BAD-02*300.00***11:B:1*Y*A*Y*I~",
+        "HI*ABK:I10~",
+        "SV1*HC:93000*150.00*UN*1***1~",
+        "SV1*HC:93010*100.00*UN*1***1~",
+        "SE*13*0001~",
+        "GE*1*42~",
+        "IEA*1*000000042~"
+      ].join("\n");
+      runActive();
+    };
+    document.getElementById('sInst').onclick = () => {
+      setChip('sInst');
+      setMode('scrub');
+      x12El.value = [
+        "ISA*00*          *00*          *ZZ*HOSPITAL01     *ZZ*PAYER01        *261227*1100*^*00501*000000101*0*P*:~",
+        "GS*HC*HOSPITAL01*PAYER01*20261227*1100*101*X*005010X223A2~",
+        "ST*837*0001*005010X223A2~",
+        "BHT*0019*00*INST101*20261227*1100*CH~",
+        "NM1*85*2*METRO GENERAL HOSPITAL*****XX*1234567893~",
+        "CLM*INST-CLM-01*1850.00***13:A:1*Y*A*Y*I~",
+        "HI*ABK:K5730~",
+        "SV2*0450*HC:45380*1200.00*UN*1~",
+        "SV2*0450*HC:45378*600.00*UN*1~",
+        "SV2*9999**50.00*UN*1~",
+        "SE*9*0001~",
+        "GE*1*101~",
+        "IEA*1*000000101~"
+      ].join("\n");
+      renderScrub();
+    };
+    document.getElementById('sRemit').onclick = () => {
+      setChip('sRemit');
+      setMode('scrub');
+      x12El.value = [
+        "ISA*00*          *00*          *ZZ*PAYER01        *ZZ*CLINIC01       *261227*1200*^*00501*000000042*0*P*:~",
+        "GS*HP*PAYER01*CLINIC01*20261227*1200*1*X*005010X221A1~",
+        "ST*835*0001~",
+        "BPR*I*118.40*C*ACH*CCP*01*999999999*DA*123456*1512345678**01*888888888*DA*654321*20261227~",
+        "TRN*1*TRACE000000042*1512345678~",
+        "CLP*CLM-01*1*250.00*118.40*29.60*MC*ICN1~",
+        "CAS*CO*45*102.00~",
+        "CAS*PR*2*29.60~",
+        "LQ*HE*N657~",
+        "CLP*CLM-02*4*300.00*0.00*0.00*MC*ICN2~",
+        "CAS*CO*97*300.00~",
+        "LQ*HE*M15~",
+        "SE*11*0001~",
+        "GE*1*1~",
+        "IEA*1*000000042~"
+      ].join("\n");
+      renderScrub();
+    };
+    document.getElementById('sElig').onclick = () => {
+      setChip('sElig');
+      setMode('scrub');
+      x12El.value = [
+        "ISA*00*          *00*          *ZZ*PAYER01        *ZZ*CLINIC01       *261227*0900*^*00501*000000271*0*P*:~",
+        "GS*HB*PAYER01*CLINIC01*20261227*0900*271*X*005010X279A1~",
+        "ST*271*0001*005010X279A1~",
+        "BHT*0022*11*ELIG271*20261227*0900~",
+        "NM1*PR*2*BLUE SHIELD PPO*****PI*00060~",
+        "NM1*1P*2*ACME PRIMARY CARE*****XX*1234567893~",
+        "NM1*IL*1*DOE*JANE****MI*XYZ987654321~",
+        "DTP*291*D8*20261227~",
+        "EB*1*IND*30**GOLD PPO PLAN*******Y~",
+        "EB*B*IND*98**OFFICE VISIT*27*35.00*****Y~",
+        "EB*C*IND*30**ANNUAL DEDUCTIBLE*23*1500.00*****Y~",
+        "EB*A*IND*30**COINSURANCE*23**.20****Y~",
+        "EB*G*IND*30**OUT OF POCKET MAX*23*6500.00*****Y~",
+        "SE*12*0001~",
+        "GE*1*271~",
+        "IEA*1*000000271~"
+      ].join("\n");
+      renderScrub();
+    };
+    document.getElementById('sBad835').onclick = () => {
+      setChip('sBad835');
+      setMode('scrub');
+      x12El.value = [
+        "ISA*00*          *00*          *ZZ*PAYER01        *ZZ*CLINIC01       *261227*1200*^*00501*000000042*0*P*:~",
+        "GS*HP*PAYER01*CLINIC01*20261227*1200*1*X*005010~",
+        "ST*835*0001~",
+        "BPR*I*118.41*C*ACH*CCP*01*999999999*DA*123456*1512345678**01*888888888*DA*654321*20261227~",
+        "TRN*1*TRACE000000042*1512345678~",
+        "CLP*CLM-CLEAN-01*1*250.00*118.40*29.60*MC*SIM1~",
+        "CAS*CO*45*102.00~",
+        "CAS*PR*2*29.59~",
+        "SE*7*0001~",
+        "GE*1*1~",
+        "IEA*1*000000042~"
+      ].join("\n");
+      renderScrub();
+    };
+
+    document.getElementById('sRemit').click();
+  </script>
+</body>
+</html>

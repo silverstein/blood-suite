@@ -1,0 +1,271 @@
+namespace claimcheck
+
+// ClaimCheck v0.2 CLI + Air-Gapped MCP Server (caps: [.Fs, .Stdio, .Env], zero .Net / zero .Process).
+
+priv const VERSION: str = "0.2.0"
+
+priv const SCHEMA_SCRUB: str = r#"{"type":"object","properties":{"x12":{"type":"string","description":"Raw ANSI X12 837P, 837I, 835, 270, or 271 text"}},"required":["x12"]}"#
+priv const SCHEMA_SIM: str = r#"{"type":"object","properties":{"x12_837":{"type":"string","description":"Raw ANSI X12 837P/837I claim interchange"}},"required":["x12_837"]}"#
+priv const SCHEMA_CARC: str = r#"{"type":"object","properties":{"group":{"type":"string","description":"CAS group code (CO, PR, OA, PI)"},"code":{"type":"string","description":"CARC code (e.g. 45, 97, 29, 197, 2)"},"rarc":{"type":"string","description":"Optional RARC code (e.g. M15, MA130, N130)"}},"required":["code"]}"#
+priv const SCHEMA_EMPTY: str = r#"{"type":"object","properties":{}}"#
+
+@derive(std.Json)
+pub struct McpScrubArgs { pub x12: str }
+
+@derive(std.Json)
+pub struct McpSimArgs { pub x12_837: str }
+
+@derive(std.Json)
+pub struct McpCarcArgs {
+    pub group: str = "CO"
+    pub code: str
+    pub rarc: str = ""
+}
+
+pub fn build_claimcheck_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let s1 = mcp.Schema.parse(SCHEMA_SCRUB)?
+    let s2 = mcp.Schema.parse(SCHEMA_SIM)?
+    let s3 = mcp.Schema.parse(SCHEMA_CARC)?
+    let s4 = mcp.Schema.parse(SCHEMA_EMPTY)?
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new(
+            "claimcheck_scrub",
+            "Scrub raw ANSI X12 837P, 837I (UB-04), 835 (with plain-English CARC/RARC denial translation), or 270/271 (eligibility decoder) locally with zero PHI upload.",
+            move s1,
+        ),
+        mcp.Tool.new(
+            "claimcheck_simulate",
+            "Run the deterministic clearinghouse lifecycle simulator on a raw 837 interchange, emitting 999, 277CA, and SNIP-3-balanced 835 responses.",
+            move s2,
+        ),
+        mcp.Tool.new(
+            "claimcheck_translate_carc",
+            "Translate a healthcare X12 CAS group code + CARC/RARC denial code into a plain-English explanation and concrete billing-team action.",
+            move s3,
+        ),
+        mcp.Tool.new(
+            "claimcheck_verify",
+            "Run Blood pkg/verify exhaustive formal proof + mutation gate on the clearinghouse adjudication state machine.",
+            move s4,
+        ),
+    ])?
+}
+
+pub fn build_claimcheck_session() -> mcp.Session fails { mcp.Error } {
+    let cat = build_claimcheck_catalog()?
+    let cfg = mcp.Session.Config.new("claimcheck", VERSION.clone())
+    cfg.instructions = .Some("ClaimCheck v0.2 is a compile-time air-gapped (zero network) X12 837P/837I/835/270/271 SNIP-3 balancing, 56-pair NCCI/MUE scrubber, CARC/RARC denial translator, and deterministic clearinghouse simulator.")
+    mcp.Session.new(move cfg, move cat)?
+}
+
+pub fn dispatch_claimcheck_tool(call: mcp.Tool.Call) -> mcp.Tool.Result {
+    if call.name == "claimcheck_scrub" {
+        match try call.decode<McpScrubArgs>() {
+            .Ok(a) => {
+                let r = scrub_x12(a.x12)
+                mcp.Tool.Result.structured<ScrubReport>(r) catch {
+                    mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error("invalid args: ${bad.format()}")
+        }
+    } else if call.name == "claimcheck_simulate" {
+        match try call.decode<McpSimArgs>() {
+            .Ok(a) => {
+                let r = simulate_clearinghouse(a.x12_837)
+                mcp.Tool.Result.structured<SimLifecycleResult>(r) catch {
+                    mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error("invalid args: ${bad.format()}")
+        }
+    } else if call.name == "claimcheck_translate_carc" {
+        match try call.decode<McpCarcArgs>() {
+            .Ok(a) => {
+                let (expl, act) = translate_carc(a.code)
+                let rem: Vec<str> = if a.rarc.is_empty() { [] } else { [translate_rarc(a.rarc)] }
+                let out = TranslatedAdjustment {
+                    claim_id: ""
+                    group: a.group.clone()
+                    group_meaning: translate_cas_group(a.group)
+                    code: a.code.clone()
+                    amount: ""
+                    explanation: expl
+                    action: act
+                    remarks: rem
+                }
+                mcp.Tool.Result.structured<TranslatedAdjustment>(out) catch {
+                    mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error("invalid args: ${bad.format()}")
+        }
+    } else if call.name == "claimcheck_verify" {
+        let p = prove_claim_lifecycle()
+        mcp.Tool.Result.structured<ClaimProofSummary>(p) catch {
+            mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+        }
+    } else {
+        mcp.Tool.Result.error("unknown tool: ${call.name}")
+    }
+}
+
+pub fn run_claimcheck_mcp() -> u8 needs { std.sys.Stdio } {
+    try {
+        let session = build_claimcheck_session()?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool { call } => {
+                    let id = call.id
+                    let res = dispatch_claimcheck_tool(call)
+                    let _ = session.reply_tool(id, move res)
+                }
+                _ => ()
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("claimcheck mcp error: ${message}"); 1u8 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("claimcheck stdio error: ${message}"); 1u8 }
+    }
+}
+
+pub fn sample_mixed_837() -> str {
+    """
+ISA*00*          *00*          *ZZ*CLINIC01       *ZZ*PAYER01        *261227*1030*^*00501*000000042*0*P*:~
+GS*HC*CLINIC01*PAYER01*20261227*1030*42*X*005010X222A1~
+ST*837*0001*005010X222A1~
+BHT*0019*00*BATCH42*20261227*1030*CH~
+NM1*85*2*ACME PRIMARY CARE*****XX*1234567893~
+CLM*CLM-CLEAN-01*250.00***11:B:1*Y*A*Y*I~
+HI*ABK:I10*ABF:E119~
+SV1*HC:99214*175.00*UN*1***1~
+SV1*HC:93000*75.00*UN*1***1:2~
+NM1*85*2*BAD BILLING LAB*****XX*1234567890~
+CLM*CLM-BAD-02*300.00***11:B:1*Y*A*Y*I~
+HI*ABK:I10~
+SV1*HC:93000*150.00*UN*1***1~
+SV1*HC:93010*100.00*UN*1***1~
+SE*13*0001~
+GE*1*42~
+IEA*1*000000042~
+"""
+}
+
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        """
+ClaimCheck v0.2.0 - Air-Gapped Healthcare X12 (837P/837I/835/270/271) Scrubber & Simulator (Blood)
+Compile-time air-gapped: caps: [.Fs, .Stdio, .Env] (zero PHI can leave this machine).
+
+Usage:
+  claimcheck scrub <file.x12>         Scrub 837P/837I/835/270/271 + CARC/RARC translation
+  claimcheck sim <file.837>           Run deterministic 837 -> 999 -> 277CA -> 835 simulation
+  claimcheck carc <GROUP> <CODE>      Translate a CARC code (e.g. claimcheck carc CO 97)
+  claimcheck verify                   Run Blood pkg/verify formal proof + mutation gate
+  claimcheck demo                     Run built-in mixed 837 scrub + 835 simulation + CARC decode
+  claimcheck mcp                      Start air-gapped stdio MCP server
+"""
+    )?
+}
+
+fn print_report(r: ScrubReport) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("=== CLAIMCHECK SCRUB (X12 ${r.transaction_type}) ===\n")?
+    std.sys.Stdio.write_out("Status: ${if r.ok { "PASS" } else { "REJECTED" }} | Items: ${r.claim_count} | Billed: ${format_usd(r.total_billed_cents)} | Paid: ${format_usd(r.total_paid_cents)}\n")?
+    std.sys.Stdio.write_out("Errors: ${r.error_count} | Warnings: ${r.warning_count}\n")?
+    for i in 0..r.findings.len() {
+        let f = r.findings[i]
+        let clm = if f.claim_id.is_empty() { "" } else { " [${f.claim_id}]" }
+        std.sys.Stdio.write_out("  [${f.severity}] ${f.rule_id}${clm} (seg ${f.segment_index}): ${f.message}\n")?
+    }
+    if r.denials.len() > 0 {
+        std.sys.Stdio.write_out("\nTranslated 835 Adjustments (${r.denials.len()}):\n")?
+        for i in 0..r.denials.len() {
+            let d = r.denials[i]
+            std.sys.Stdio.write_out("  [${d.claim_id}] ${d.group}-${d.code} (${d.amount}): ${d.explanation}\n    Action: ${d.action}\n")?
+        }
+    }
+    if r.eligibility is .Some(el) {
+        std.sys.Stdio.write_out("\nEligibility (${el.kind}) | Payer: ${el.payer_name} | Subscriber: ${el.subscriber_name} (${el.subscriber_id})\n")?
+        for i in 0..el.benefits.len() {
+            let b = el.benefits[i]
+            std.sys.Stdio.write_out("  - ${b.category} | ${b.service_type} | ${b.coverage_level} ${b.in_network} ${b.amount}${b.percent} ${b.period}\n")?
+        }
+    }
+}
+
+fn run_demo() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = sample_mixed_837()
+    let rep = scrub_x12(raw)
+    print_report(rep)?
+    std.sys.Stdio.write_out("\n")?
+    let sim = simulate_clearinghouse(raw)
+    std.sys.Stdio.write_out("=== DETERMINISTIC CLEARINGHOUSE SIMULATION (837 -> 999 -> 277CA -> 835) ===\n")?
+    std.sys.Stdio.write_out("999 Ack: ${if sim.accepted_999 { "ACCEPTED" } else { "REJECTED" }} | Claims Accepted: ${sim.claims_accepted} | Rejected: ${sim.claims_rejected}\n")?
+    std.sys.Stdio.write_out("Total Billed: USD ${sim.total_billed} | Total 835 Paid: USD ${sim.total_paid} | Emitted 835 SNIP-3 Balanced: ${if sim.remit_835_balanced { "PASS" } else { "FAIL" }}\n\n")?
+    let rem_rep = scrub_x12(sim.x12_835)
+    print_report(rem_rep)?
+    std.sys.Stdio.write_out("\n")?
+    let p = prove_claim_lifecycle()
+    std.sys.Stdio.write_out("=== FORMAL PROOF (pkg/verify) ===\n${p.summary}\n")?
+    if sim.remit_835_balanced && p.proved { 0u8 } else { 1u8 }
+}
+
+fn report_io() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("claimcheck I/O error")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            print_usage() catch { std.sys.IoError { .. } => return report_io() }
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "demo" {
+            return run_demo() catch { std.sys.IoError { .. } => report_io() }
+        }
+        if cmd == "verify" {
+            let p = prove_claim_lifecycle()
+            std.sys.Stdio.write_out("${p.summary}\n") catch { std.sys.IoError { .. } => return report_io() }
+            return if p.proved && p.mutants_caught == 2 { 0u8 } else { 1u8 }
+        }
+        if cmd == "carc" && args.len() >= 3 {
+            let grp = args[1]
+            let code = args[2]
+            let (expl, act) = translate_carc(code)
+            std.sys.Stdio.write_out("${grp}-${code} (${translate_cas_group(grp)})\nMeaning: ${expl}\nAction:  ${act}\n") catch {
+                std.sys.IoError { .. } => return report_io()
+            }
+            return 0u8
+        }
+        if cmd == "mcp" {
+            return run_claimcheck_mcp()
+        }
+        if cmd == "scrub" && args.len() >= 2 {
+            let raw = std.sys.Fs.read_text(args[1]) catch {
+                std.sys.IoError { .. } => return report_io()
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid UTF-8 in X12 file"); return 1u8 }
+            }
+            let r = scrub_x12(raw)
+            print_report(r) catch { std.sys.IoError { .. } => return report_io() }
+            return if r.ok { 0u8 } else { 1u8 }
+        }
+        if cmd == "sim" && args.len() >= 2 {
+            let raw = std.sys.Fs.read_text(args[1]) catch {
+                std.sys.IoError { .. } => return report_io()
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid UTF-8 in X12 file"); return 1u8 }
+            }
+            let sim = simulate_clearinghouse(raw)
+            std.sys.Stdio.write_out("--- 999 ---\n${sim.x12_999}\n\n--- 277CA ---\n${sim.x12_277ca}\n\n--- 835 ---\n${sim.x12_835}\n") catch {
+                std.sys.IoError { .. } => return report_io()
+            }
+            return if sim.remit_835_balanced { 0u8 } else { 1u8 }
+        }
+        print_usage() catch { std.sys.IoError { .. } => return report_io() }
+        0u8
+    }
+}

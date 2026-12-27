@@ -1,0 +1,504 @@
+namespace docket
+
+@derive(Copy, Eq, Show)
+pub enum ReviewTag {
+    Unreviewed,
+    Responsive,
+    Privileged,
+    Redacted,
+    Withheld,
+}
+
+pub fn tag_label(t: ReviewTag) -> str {
+    match t {
+        .Unreviewed => "Unreviewed"
+        .Responsive => "Responsive"
+        .Privileged => "Privileged"
+        .Redacted => "Redacted"
+        .Withheld => "Withheld"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum IssueKind {
+    SymlinkSkipped,
+    UnsupportedFormat,
+    UnsupportedBundle,
+    UnreadableFile,
+    UnreadableDir,
+    ExtractionWarning,
+    NeedsOcr,
+}
+
+pub fn issue_label(k: IssueKind) -> str {
+    match k {
+        .SymlinkSkipped => "Symlink refused"
+        .UnsupportedFormat => "Unsupported format"
+        .UnsupportedBundle => "Unsupported package"
+        .UnreadableFile => "Unreadable file"
+        .UnreadableDir => "Unreadable folder"
+        .ExtractionWarning => "Extraction warning"
+        .NeedsOcr => "OCR needed (scanned PDF)"
+    }
+}
+
+pub struct CensusIssue {
+    pub path: str
+    pub name: str
+    pub kind: IssueKind
+    pub detail: str
+}
+
+pub struct CensusEntry {
+    pub path: str
+    pub name: str
+    pub format: DocFormat
+}
+
+pub struct CensusReport {
+    pub root: str
+    pub total_entries: u64
+    pub supported_count: u64
+    pub txt_count: u64
+    pub md_count: u64
+    pub pdf_count: u64
+    pub docx_count: u64
+    pub eml_count: u64
+    pub unsupported_count: u64
+    pub symlinks_refused: u64
+    pub unreadable_count: u64
+    pub candidates: Vec<CensusEntry>
+    pub issues: Vec<CensusIssue>
+}
+
+/// Private census: walks a directory tree using kernel entry kinds (`Fs.list`),
+/// refuses symlinks and Apple document bundles without following them, and
+/// NEVER reads a single byte of document content.
+pub fn run_census(root: str) -> CensusReport needs { std.sys.Fs } {
+    let report = CensusReport {
+        root: root.clone()
+        total_entries: 0
+        supported_count: 0
+        txt_count: 0
+        md_count: 0
+        pdf_count: 0
+        docx_count: 0
+        eml_count: 0
+        unsupported_count: 0
+        symlinks_refused: 0
+        unreadable_count: 0
+        candidates: []
+        issues: []
+    }
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0 {
+        let dir = stack.pop() catch { NotFound {} => break }
+        let entries_res = try std.sys.Fs.list(dir)
+        let entries = match entries_res {
+            .Ok(es) => es
+            .Err(_) => {
+                report.unreadable_count += 1
+                report.issues.push(CensusIssue {
+                    path: dir.clone()
+                    name: dir
+                    kind: .UnreadableDir
+                    detail: "permission denied or cannot list folder"
+                })
+                continue
+            }
+        }
+        // Sort entries by name for deterministic ordering across runs.
+        entries.sort_by { a, b =>
+            if a.name < b.name { Ordering.Less }
+            else if a.name > b.name { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if e.name.starts_with(".") { continue }
+            let full = std.path.join(dir, e.name)
+            report.total_entries += 1
+            match e.kind {
+                .Symlink => {
+                    report.symlinks_refused += 1
+                    report.issues.push(CensusIssue {
+                        path: full
+                        name: e.name.clone()
+                        kind: .SymlinkSkipped
+                        detail: "symbolic link refused by safety policy"
+                    })
+                }
+                .Dir => {
+                    if is_bundle_dir_name(e.name) {
+                        report.unsupported_count += 1
+                        report.issues.push(CensusIssue {
+                            path: full
+                            name: e.name.clone()
+                            kind: .UnsupportedBundle
+                            detail: "macOS document bundle not supported"
+                        })
+                    } else {
+                        stack.push(full)
+                    }
+                }
+                .File => {
+                    let fmt = classify_name(e.name)
+                    match fmt {
+                        .Unsupported => {
+                            report.unsupported_count += 1
+                            report.issues.push(CensusIssue {
+                                path: full
+                                name: e.name.clone()
+                                kind: .UnsupportedFormat
+                                detail: "unsupported file extension"
+                            })
+                        }
+                        _ => {
+                            report.supported_count += 1
+                            match fmt {
+                                .Text => report.txt_count += 1
+                                .Markdown => report.md_count += 1
+                                .Pdf => report.pdf_count += 1
+                                .Docx => report.docx_count += 1
+                                .Email => report.eml_count += 1
+                                .Unsupported => {}
+                            }
+                            report.candidates.push(CensusEntry {
+                                path: full
+                                name: e.name.clone()
+                                format: fmt
+                            })
+                        }
+                    }
+                }
+                .Other => {
+                    report.unsupported_count += 1
+                    report.issues.push(CensusIssue {
+                        path: full
+                        name: e.name.clone()
+                        kind: .UnsupportedFormat
+                        detail: "non-regular filesystem entry skipped"
+                    })
+                }
+            }
+        }
+    }
+    report
+}
+
+pub struct VaultDoc {
+    pub id: u64
+    pub name: str
+    pub path: str
+    pub format: DocFormat
+    pub bytes: u64
+    pub pages: u64
+    pub hash_hex: str
+    pub dup_of: Option<u64>
+    pub text: str
+    pub text_lower: str
+    pub tag: ReviewTag
+    pub priv_reason: str
+    pub note: str
+}
+
+pub struct Vault {
+    pub root: str
+    pub census: CensusReport
+    pub docs: Vec<VaultDoc>
+    pub duplicates_found: u64
+    pub total_bytes: u64
+    pub total_pages: u64
+    pub issues: Vec<CensusIssue>
+}
+
+/// Build an authorized local document vault after census.
+/// Pure `Fs` authority only: compile-time impossible to touch the network.
+pub fn ingest_folder(root: str) -> Vault needs { std.sys.Fs } {
+    let census = run_census(root)
+    let docs: Vec<VaultDoc> = []
+    let issues: Vec<CensusIssue> = []
+    for i in 0..census.issues.len() {
+        let it = census.issues[i]
+        issues.push(CensusIssue {
+            path: it.path.clone()
+            name: it.name.clone()
+            kind: it.kind
+            detail: it.detail.clone()
+        })
+    }
+    let seen_hashes = Map.new<u64, u64>()
+    let dup_count: u64 = 0
+    let total_bytes: u64 = 0
+    let total_pages: u64 = 0
+    let next_id: u64 = 1
+
+    for i in 0..census.candidates.len() {
+        let cand = census.candidates[i]
+        let raw_res = try std.sys.Fs.read(cand.path)
+        let raw = match raw_res {
+            .Ok(b) => b
+            .Err(_) => {
+                issues.push(CensusIssue {
+                    path: cand.path.clone()
+                    name: cand.name.clone()
+                    kind: .UnreadableFile
+                    detail: "permission denied reading file"
+                })
+                continue
+            }
+        }
+        let h = fnv1a_64(raw.view_of())
+        let dup_of: Option<u64> = seen_hashes.lookup(h)
+        if dup_of is .None {
+            seen_hashes.insert(h, next_id)
+        } else {
+            dup_count += 1
+        }
+        let ext = extract_bytes(cand.format, raw.view_of())
+        if !ext.ok {
+            let ik = if ext.note.contains("OCR needed") { IssueKind.NeedsOcr } else { IssueKind.ExtractionWarning }
+            issues.push(CensusIssue {
+                path: cand.path.clone()
+                name: cand.name.clone()
+                kind: ik
+                detail: ext.note.clone()
+            })
+        }
+        let doc_bytes = raw.len()
+        total_bytes += doc_bytes
+        total_pages += ext.pages
+        let lo = ascii_lower(ext.text)
+        docs.push(VaultDoc {
+            id: next_id
+            name: cand.name.clone()
+            path: cand.path.clone()
+            format: cand.format
+            bytes: doc_bytes
+            pages: ext.pages
+            hash_hex: hex_u64(h)
+            dup_of
+            text: ext.text
+            text_lower: lo
+            tag: .Unreviewed
+            priv_reason: ""
+            note: ext.note
+        })
+        next_id += 1
+    }
+
+    Vault {
+        root: root.clone()
+        census
+        docs
+        duplicates_found: dup_count
+        total_bytes
+        total_pages
+        issues
+    }
+}
+
+pub struct SearchHit {
+    pub doc_index: u64
+    pub doc_id: u64
+    pub name: str
+    pub path: str
+    pub score: u64
+    pub matched_terms: u64
+    pub total_terms: u64
+    pub same_paragraph: bool
+    pub snippet: str
+}
+
+fn stem_term(term: str) -> str {
+    let t = term.trim()
+    if t.len() <= 4 { return t }
+    if t.ends_with("ing") && t.len() > 6 { return t[0..(t.len() - 3)].clone() }
+    if t.ends_with("al") && t.len() > 5 { return t[0..(t.len() - 2)].clone() }
+    if t.ends_with("ed") && t.len() > 5 { return t[0..(t.len() - 2)].clone() }
+    if t.ends_with("es") && t.len() > 5 { return t[0..(t.len() - 2)].clone() }
+    if t.ends_with("s") && t.len() > 4 { return t[0..(t.len() - 1)].clone() }
+    if t.ends_with("e") && t.len() > 5 { return t[0..(t.len() - 1)].clone() }
+    t
+}
+
+fn split_query_terms(query: str) -> Vec<str> {
+    let lo = ascii_lower(query.trim())
+    let raw_parts = lo.split(" ")
+    let terms: Vec<str> = []
+    for i in 0..raw_parts.len() {
+        let p = raw_parts[i].trim()
+        if !p.is_empty() {
+            terms.push(stem_term(p))
+        }
+    }
+    terms
+}
+
+fn make_snippet(text: str, byte_pos: u64, radius: u64) -> str {
+    if text.is_empty() { return "" }
+    let start_raw = if byte_pos > radius { byte_pos - radius } else { 0u64 }
+    let end_raw = if byte_pos + radius < text.len() { byte_pos + radius } else { text.len() }
+    let start = text.floor_char_boundary(start_raw)
+    let end = text.floor_char_boundary(end_raw)
+    let slice = text[start..end].clone().replace("\n", " ").replace("\r", " ")
+    let clean = slice.trim()
+    let out = ""
+    if start > 0 { out.push("...") }
+    out.push(clean)
+    if end < text.len() { out.push("...") }
+    out
+}
+
+/// Split document text into paragraphs (separated by blank lines) and check whether
+/// a single provision/paragraph contains all query terms together.
+fn best_paragraph_match(doc_text: str, doc_lower: str, terms: [str]) -> (bool, str) {
+    let paras = doc_lower.split("\n\n")
+    let orig_paras = doc_text.split("\n\n")
+    let best_idx: u64 = 0
+    let best_count: u64 = 0
+    for i in 0..paras.len() {
+        let p = paras[i]
+        let hits: u64 = 0
+        for t_idx in 0..terms.len() {
+            if p.contains(terms[t_idx]) { hits += 1 }
+        }
+        if hits > best_count {
+            best_count = hits
+            best_idx = i
+        }
+    }
+    let all_in_one = terms.len() > 0 && best_count == terms.len()
+    let snippet = if best_idx < orig_paras.len() && best_count > 0 {
+        let p_orig = orig_paras[best_idx].replace("\n", " ").trim()
+        if p_orig.len() > 220 {
+            let cut = p_orig.floor_char_boundary(220)
+            let s = p_orig[0..cut].clone()
+            s.push("...")
+            s
+        } else {
+            p_orig
+        }
+    } else {
+        make_snippet(doc_text, 0, 110)
+    }
+    (all_in_one, snippet)
+}
+
+/// Search the vault by either multi-term ranked keyword search (with same-provision
+/// co-occurrence scoring) or full Blood `pkg/regex` pattern matching.
+pub fn search_vault(
+    vault: Vault,
+    query: str,
+    use_regex: bool,
+    filter_tag: Option<ReviewTag>,
+) -> Vec<SearchHit> {
+    let hits: Vec<SearchHit> = []
+    let q = query.trim()
+
+    if q.is_empty() {
+        for i in 0..vault.docs.len() {
+            let d = vault.docs[i]
+            if filter_tag is .Some(ft) {
+                if d.tag != ft { continue }
+            }
+            hits.push(SearchHit {
+                doc_index: i
+                doc_id: d.id
+                name: d.name.clone()
+                path: d.path.clone()
+                score: 1
+                matched_terms: 0
+                total_terms: 0
+                same_paragraph: false
+                snippet: make_snippet(d.text, 0, 110)
+            })
+        }
+        return hits
+    }
+
+    if use_regex {
+        let m_res = try regex.Matcher.compile(q, regex.CompileOptions { budget: .Runtime })
+        let matcher = match m_res {
+            .Ok(m) => m
+            .Err(_) => return hits
+        }
+        for i in 0..vault.docs.len() {
+            let d = vault.docs[i]
+            if filter_tag is .Some(ft) {
+                if d.tag != ft { continue }
+            }
+            if regex.find(matcher, d.text) is .Some(span) {
+                let all_spans = regex.find_all(matcher, d.text)
+                let count = all_spans.len()
+                hits.push(SearchHit {
+                    doc_index: i
+                    doc_id: d.id
+                    name: d.name.clone()
+                    path: d.path.clone()
+                    score: 100u64 + count * 10u64
+                    matched_terms: 1
+                    total_terms: 1
+                    same_paragraph: true
+                    snippet: make_snippet(d.text, span.lo, 100)
+                })
+            }
+        }
+    } else {
+        let terms = split_query_terms(q)
+        if terms.is_empty() { return hits }
+        for i in 0..vault.docs.len() {
+            let d = vault.docs[i]
+            if filter_tag is .Some(ft) {
+                if d.tag != ft { continue }
+            }
+            let matched: u64 = 0
+            let first_pos: u64 = 0
+            let has_pos = false
+            for t_i in 0..terms.len() {
+                let term = terms[t_i]
+                let f = try d.text_lower.find(term)
+                if f is .Ok(pos) {
+                    matched += 1
+                    if !has_pos {
+                        first_pos = pos
+                        has_pos = true
+                    }
+                } else {
+                    // Also allow matching against filename
+                    if ascii_lower(d.name).contains(term) {
+                        matched += 1
+                    }
+                }
+            }
+            if matched > 0 {
+                let (same_para, para_snip) = best_paragraph_match(d.text, d.text_lower, terms.view_of())
+                // Strongly reward matching all terms in one provision over split decoys.
+                let score = matched * 25u64
+                    + (if matched == terms.len() { 100u64 } else { 0u64 })
+                    + (if same_para { 150u64 } else { 0u64 })
+                let snip = if same_para { para_snip } else { make_snippet(d.text, first_pos, 100) }
+                hits.push(SearchHit {
+                    doc_index: i
+                    doc_id: d.id
+                    name: d.name.clone()
+                    path: d.path.clone()
+                    score
+                    matched_terms: matched
+                    total_terms: terms.len()
+                    same_paragraph: same_para
+                    snippet: snip
+                })
+            }
+        }
+    }
+
+    hits.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less }
+        else if a.score < b.score { Ordering.Greater }
+        else if a.doc_id < b.doc_id { Ordering.Less }
+        else if a.doc_id > b.doc_id { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    hits
+}

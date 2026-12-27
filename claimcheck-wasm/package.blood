@@ -1,0 +1,8 @@
+Package {
+    name: "claimcheck-wasm"
+    version: "0.1.0"
+    entry: "claimcheck.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["claimcheck_wasm_*"] }
+}

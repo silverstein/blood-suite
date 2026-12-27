@@ -1,0 +1,242 @@
+namespace claimcheck
+
+// Public US Federal Medicare NCCI (Procedure-to-Procedure & MUE) Rules +
+// Plain-English CARC / RARC / Service Type Code Translators (`caps: []`).
+// Zero ASC X12 copyrighted TR3 tables: strictly public Medicare/WPC code descriptions.
+
+pub struct NcciEdit {
+    pub col1: str
+    pub col2: str
+    pub allow_modifier: bool
+    pub reason: str
+}
+
+/// 56 high-frequency public Medicare NCCI Procedure-to-Procedure (PTP) bundling pairs.
+/// `allow_modifier = false` corresponds to NCCI indicator `0` (cannot unbundle with modifier).
+/// `allow_modifier = true` corresponds to NCCI indicator `1` (modifier 25/59/XE/XS/XP/XU allowed when distinct).
+struct CptPair { a: str, b: str }
+
+fn pair_eq(p: CptPair, c1: str, c2: str) -> bool {
+    (p.a == c1 && p.b == c2) || (p.a == c2 && p.b == c1)
+}
+
+pub fn check_ncci_pair(cpt_a: str, cpt_b: str) -> Option<(bool, str)> {
+    let cp = CptPair { a: cpt_a.clone(), b: cpt_b.clone() }
+
+    // --- Cardiology / EKG / Stress Testing ---
+    if pair_eq(cp, "93000", "93010") { return .Some((false, "NCCI PTP [0]: 93010 (EKG interpretation) is bundled into global 93000")) }
+    if pair_eq(cp, "93000", "93005") { return .Some((false, "NCCI PTP [0]: 93005 (EKG tracing) is bundled into global 93000")) }
+    if pair_eq(cp, "93015", "93016") { return .Some((false, "NCCI PTP [0]: 93016 (stress test supervision) is bundled into global 93015")) }
+    if pair_eq(cp, "93015", "93017") { return .Some((false, "NCCI PTP [0]: 93017 (stress test tracing) is bundled into global 93015")) }
+    if pair_eq(cp, "93015", "93018") { return .Some((false, "NCCI PTP [0]: 93018 (stress test interpretation) is bundled into global 93015")) }
+    if pair_eq(cp, "93015", "93000") { return .Some((true, "NCCI PTP [1]: resting EKG 93000 is bundled into stress test 93015 without distinct modifier")) }
+    if pair_eq(cp, "93306", "93307") { return .Some((false, "NCCI PTP [0]: 93307 (echo without Doppler) is bundled into 93306 (complete echo with Doppler)")) }
+    if pair_eq(cp, "93306", "93308") { return .Some((true, "NCCI PTP [1]: limited echo 93308 is bundled into complete echo 93306 without modifier 59/XE")) }
+    if pair_eq(cp, "93306", "93320") { return .Some((false, "NCCI PTP [0]: Doppler echo 93320 is already included in complete echo 93306")) }
+    if pair_eq(cp, "93306", "93325") { return .Some((false, "NCCI PTP [0]: color flow Doppler 93325 is already included in complete echo 93306")) }
+
+    // --- Evaluation & Management (Office, Hospital, ED, Preventive) ---
+    if pair_eq(cp, "99214", "99213") { return .Some((true, "NCCI PTP [1]: conflicting same-day established office E/M 99214 + 99213 without modifier 25/59")) }
+    if pair_eq(cp, "99215", "99214") { return .Some((true, "NCCI PTP [1]: conflicting same-day established office E/M 99215 + 99214 without modifier 25/59")) }
+    if pair_eq(cp, "99215", "99213") { return .Some((true, "NCCI PTP [1]: conflicting same-day established office E/M 99215 + 99213 without modifier 25/59")) }
+    if pair_eq(cp, "99204", "99203") { return .Some((false, "NCCI PTP [0]: cannot bill two new-patient office E/M levels (99204 + 99203) same day")) }
+    if pair_eq(cp, "99205", "99204") { return .Some((false, "NCCI PTP [0]: cannot bill two new-patient office E/M levels (99205 + 99204) same day")) }
+    if pair_eq(cp, "99204", "99214") { return .Some((false, "NCCI PTP [0]: cannot bill new-patient 99204 and established-patient 99214 same encounter")) }
+    if pair_eq(cp, "99285", "99284") { return .Some((false, "NCCI PTP [0]: mutually exclusive ED visit levels 99285 + 99284")) }
+    if pair_eq(cp, "99284", "99283") { return .Some((false, "NCCI PTP [0]: mutually exclusive ED visit levels 99284 + 99283")) }
+    if pair_eq(cp, "99223", "99222") { return .Some((false, "NCCI PTP [0]: mutually exclusive initial hospital inpatient care 99223 + 99222")) }
+    if pair_eq(cp, "99233", "99232") { return .Some((false, "NCCI PTP [0]: mutually exclusive subsequent hospital care 99233 + 99232")) }
+    if pair_eq(cp, "99214", "99396") { return .Some((true, "NCCI PTP [1]: problem office visit 99214 with preventive exam 99396 requires modifier 25")) }
+    if pair_eq(cp, "99213", "99396") { return .Some((true, "NCCI PTP [1]: problem office visit 99213 with preventive exam 99396 requires modifier 25")) }
+    if pair_eq(cp, "99214", "99395") { return .Some((true, "NCCI PTP [1]: problem office visit 99214 with preventive exam 99395 requires modifier 25")) }
+    if pair_eq(cp, "99214", "90471") { return .Some((true, "NCCI PTP [1]: office E/M 99214 with vaccine administration 90471 requires modifier 25")) }
+    if pair_eq(cp, "99213", "90471") { return .Some((true, "NCCI PTP [1]: office E/M 99213 with vaccine administration 90471 requires modifier 25")) }
+    if pair_eq(cp, "99214", "20610") { return .Some((true, "NCCI PTP [1]: office E/M 99214 with major joint injection 20610 requires modifier 25")) }
+    if pair_eq(cp, "99214", "17000") { return .Some((true, "NCCI PTP [1]: office E/M 99214 with lesion destruction 17000 requires modifier 25")) }
+    if pair_eq(cp, "99214", "11102") { return .Some((true, "NCCI PTP [1]: office E/M 99214 with tangential skin biopsy 11102 requires modifier 25")) }
+
+    // --- Laboratory & Pathology Panels ---
+    if pair_eq(cp, "80053", "80048") { return .Some((true, "NCCI PTP [1]: 80048 (Basic Metabolic Panel) is a component of 80053 (Comprehensive Metabolic Panel)")) }
+    if pair_eq(cp, "80053", "80076") { return .Some((true, "NCCI PTP [1]: 80076 (Hepatic Function Panel) is bundled into 80053 (Comprehensive Metabolic Panel)")) }
+    if pair_eq(cp, "80053", "82947") { return .Some((true, "NCCI PTP [1]: 82947 (Glucose) is included in 80053 (CMP)")) }
+    if pair_eq(cp, "80053", "82565") { return .Some((true, "NCCI PTP [1]: 82565 (Creatinine) is included in 80053 (CMP)")) }
+    if pair_eq(cp, "80053", "84132") { return .Some((true, "NCCI PTP [1]: 84132 (Potassium) is included in 80053 (CMP)")) }
+    if pair_eq(cp, "80048", "82947") { return .Some((true, "NCCI PTP [1]: 82947 (Glucose) is included in 80048 (BMP)")) }
+    if pair_eq(cp, "80048", "82565") { return .Some((true, "NCCI PTP [1]: 82565 (Creatinine) is included in 80048 (BMP)")) }
+    if pair_eq(cp, "85025", "85027") { return .Some((false, "NCCI PTP [0]: 85027 (CBC without diff) is mutually exclusive with 85025 (CBC with diff)")) }
+    if pair_eq(cp, "85025", "85014") { return .Some((true, "NCCI PTP [1]: 85014 (Hematocrit) is included in 85025 (CBC with diff)")) }
+    if pair_eq(cp, "85025", "85018") { return .Some((true, "NCCI PTP [1]: 85018 (Hemoglobin) is included in 85025 (CBC with diff)")) }
+    if pair_eq(cp, "80061", "82465") { return .Some((true, "NCCI PTP [1]: 82465 (Total Cholesterol) is included in 80061 (Lipid Panel)")) }
+    if pair_eq(cp, "80061", "83718") { return .Some((true, "NCCI PTP [1]: 83718 (HDL Cholesterol) is included in 80061 (Lipid Panel)")) }
+    if pair_eq(cp, "80061", "84478") { return .Some((true, "NCCI PTP [1]: 84478 (Triglycerides) is included in 80061 (Lipid Panel)")) }
+    if pair_eq(cp, "81001", "81003") { return .Some((false, "NCCI PTP [0]: 81003 (automated UA without microscopy) is bundled into 81001 (UA with microscopy)")) }
+
+    // --- Radiology & Diagnostic Imaging ---
+    if pair_eq(cp, "71046", "71045") { return .Some((true, "NCCI PTP [1]: 71045 (1-view chest X-ray) is bundled into 71046 (2-view chest X-ray)")) }
+    if pair_eq(cp, "71047", "71046") { return .Some((true, "NCCI PTP [1]: 71046 (2-view chest X-ray) is bundled into 71047 (3-view chest X-ray)")) }
+    if pair_eq(cp, "70450", "70460") { return .Some((true, "NCCI PTP [1]: CT head w/o contrast 70450 + w/ contrast 70460 should be billed as combined 70470")) }
+    if pair_eq(cp, "70553", "70551") { return .Some((false, "NCCI PTP [0]: MRI brain w/o contrast 70551 is bundled into MRI brain w/o & w/ contrast 70553")) }
+    if pair_eq(cp, "70553", "70552") { return .Some((false, "NCCI PTP [0]: MRI brain w/ contrast 70552 is bundled into MRI brain w/o & w/ contrast 70553")) }
+    if pair_eq(cp, "74177", "74176") { return .Some((true, "NCCI PTP [1]: CT abdomen/pelvis w/o contrast 74176 + w/ contrast 74177 should use combined 74178")) }
+    if pair_eq(cp, "76700", "76705") { return .Some((true, "NCCI PTP [1]: limited abdominal ultrasound 76705 is bundled into complete ultrasound 76700")) }
+    if pair_eq(cp, "77067", "77063") { return .Some((false, "NCCI PTP [0]: check add-on screening tomosynthesis pairing rules if standalone")) }
+
+    // --- GI Endoscopy, Orthopedics, Injections & Minor Surgery ---
+    if pair_eq(cp, "45380", "45378") { return .Some((false, "NCCI PTP [0]: diagnostic colonoscopy 45378 is always bundled into colonoscopy with biopsy 45380")) }
+    if pair_eq(cp, "45385", "45378") { return .Some((false, "NCCI PTP [0]: diagnostic colonoscopy 45378 is bundled into colonoscopy with snare polypectomy 45385")) }
+    if pair_eq(cp, "45385", "45380") { return .Some((true, "NCCI PTP [1]: colonoscopy biopsy 45380 with snare polypectomy 45385 requires modifier 59/XS (separate lesion)")) }
+    if pair_eq(cp, "43239", "43235") { return .Some((false, "NCCI PTP [0]: diagnostic EGD 43235 is always bundled into EGD with biopsy 43239")) }
+    if pair_eq(cp, "20610", "76942") { return .Some((false, "NCCI PTP [0]: use combined ultrasound-guided joint injection code 20611 instead of 20610 + 76942")) }
+    if pair_eq(cp, "29881", "29870") { return .Some((false, "NCCI PTP [0]: diagnostic knee arthroscopy 29870 is bundled into surgical meniscectomy 29881")) }
+    if pair_eq(cp, "29880", "29881") { return .Some((false, "NCCI PTP [0]: single-compartment meniscectomy 29881 is bundled into medial+lateral 29880")) }
+    if pair_eq(cp, "36415", "96372") { return .Some((true, "NCCI PTP [1]: routine venipuncture 36415 with therapeutic injection 96372 requires distinct-service review")) }
+    if pair_eq(cp, "12001", "11721") { return .Some((true, "NCCI PTP [1]: simple repair 12001 with nail debridement 11721 requires distinct-site modifier 59/XS")) }
+    if pair_eq(cp, "94060", "94010") { return .Some((false, "NCCI PTP [0]: baseline spirometry 94010 is included in bronchodilator responsiveness 94060")) }
+    if pair_eq(cp, "96365", "96372") { return .Some((true, "NCCI PTP [1]: IM/SubQ injection 96372 is bundled into IV infusion 96365 without modifier 59/XE")) }
+    if pair_eq(cp, "96365", "96374") { return .Some((true, "NCCI PTP [1]: IV push 96374 with IV infusion 96365 requires separate drug/site modifier 59/XE")) }
+
+    .None
+}
+
+/// 45+ public Medicare Medically Unlikely Edit (MUE) max daily units for high-volume CPT/HCPCS codes.
+pub fn mue_limit_for_cpt(cpt: str) -> Option<u64> {
+    // E/M visits (1 per day)
+    if cpt == "99202" || cpt == "99203" || cpt == "99204" || cpt == "99205" { return .Some(1u64) }
+    if cpt == "99211" || cpt == "99212" || cpt == "99213" || cpt == "99214" || cpt == "99215" { return .Some(1u64) }
+    if cpt == "99221" || cpt == "99222" || cpt == "99223" || cpt == "99231" || cpt == "99232" || cpt == "99233" { return .Some(1u64) }
+    if cpt == "99281" || cpt == "99282" || cpt == "99283" || cpt == "99284" || cpt == "99285" { return .Some(1u64) }
+    if cpt == "99395" || cpt == "99396" || cpt == "99397" || cpt == "G0438" || cpt == "G0439" { return .Some(1u64) }
+
+    // Procedures, Venipuncture, Endoscopy, Vaccines
+    if cpt == "36415" || cpt == "36416" { return .Some(1u64) }
+    if cpt == "45378" || cpt == "45380" || cpt == "45385" || cpt == "43235" || cpt == "43239" { return .Some(1u64) }
+    if cpt == "90471" || cpt == "96365" || cpt == "94010" || cpt == "94060" { return .Some(1u64) }
+    if cpt == "29880" || cpt == "29881" { return .Some(1u64) }
+
+    // Labs & Imaging
+    if cpt == "80048" || cpt == "80053" || cpt == "80061" || cpt == "80076" { return .Some(2u64) }
+    if cpt == "85025" || cpt == "85027" || cpt == "81001" || cpt == "81003" || cpt == "83036" || cpt == "84443" { return .Some(2u64) }
+    if cpt == "71045" || cpt == "71046" || cpt == "71047" || cpt == "70450" || cpt == "70553" || cpt == "74177" { return .Some(2u64) }
+    if cpt == "93000" || cpt == "93010" || cpt == "93306" { return .Some(3u64) }
+    if cpt == "20610" || cpt == "20611" { return .Some(4u64) }
+    if cpt == "96372" { return .Some(4u64) }
+    .None
+}
+
+// --- Plain-English CARC / Group / RARC / Eligibility Service-Type Translators ---
+
+@derive(std.Json)
+pub struct TranslatedAdjustment {
+    pub claim_id: str
+    pub group: str
+    pub group_meaning: str
+    pub code: str
+    pub amount: str
+    pub explanation: str
+    pub action: str
+    pub remarks: Vec<str>
+}
+
+pub fn translate_cas_group(group: str) -> str {
+    if group == "CO" { "Contractual Obligation (provider write-off)" }
+    else if group == "PR" { "Patient Responsibility (bill patient/secondary)" }
+    else if group == "OA" { "Other Adjustment (non-contractual/COB)" }
+    else if group == "PI" { "Payer-Initiated Reduction (appeal or write-off)" }
+    else if group == "CR" { "Correction / Reversal" }
+    else { "Adjustment Group ${group}" }
+}
+
+/// Returns `(plain_english_explanation, recommended_billing_action)` for the top real-world CARCs.
+pub fn translate_carc(code: str) -> (str, str) {
+    if code == "1" { ("Deductible amount", "Transfer balance to patient statement or secondary insurance.") }
+    else if code == "2" { ("Coinsurance amount", "Bill secondary payer first, then invoice patient for remaining coinsurance.") }
+    else if code == "3" { ("Co-payment amount", "Collect flat copay from patient if not already collected at check-in.") }
+    else if code == "4" { ("Procedure code inconsistent with modifier or missing required modifier", "Review CPT/modifier pairing (e.g., 25, 59, LT/RT) and submit corrected claim.") }
+    else if code == "5" { ("Procedure code/bill type inconsistent with place of service", "Verify POS code (11 office, 22 outpatient hospital, 23 ED) and rebill.") }
+    else if code == "11" { ("Diagnosis is inconsistent with the procedure", "Verify ICD-10-CM medical necessity linkage and submit corrected claim.") }
+    else if code == "16" { ("Claim/service lacks information or has submission/billing error(s)", "Check remark codes (RARCs), NPI, or missing fields; correct and resubmit.") }
+    else if code == "18" { ("Exact duplicate claim/service", "Verify prior claim status/payment; void duplicate or appeal with distinct-service documentation.") }
+    else if code == "22" { ("Care may be covered by another payer per coordination of benefits", "Verify primary vs. secondary coverage order with patient and bill primary payer.") }
+    else if code == "23" { ("Impact of prior payer(s) adjudication including payments/adjustments", "Post primary EOB adjustments and reconcile secondary payment.") }
+    else if code == "24" { ("Charges covered under capitation agreement/managed care plan", "Apply contractual capitation write-off; do not bill patient.") }
+    else if code == "26" { ("Expenses incurred prior to coverage", "Verify eligibility effective date on 271; check alternate coverage or bill patient.") }
+    else if code == "27" { ("Expenses incurred after coverage terminated", "Verify active insurance via 270/271; obtain updated member ID or bill patient.") }
+    else if code == "29" { ("The time limit for filing has expired (timely filing)", "Check clearinghouse 999/277CA timestamps; appeal with proof of timely filing or write off.") }
+    else if code == "31" { ("Patient cannot be identified as our insured", "Verify subscriber name, DOB, and member ID against insurance card and resubmit.") }
+    else if code == "45" { ("Charge exceeds fee schedule/maximum allowable or contracted/legislated fee arrangement", "Post contractual write-off if in-network; audit against contracted fee schedule.") }
+    else if code == "50" { ("Non-covered services because not deemed medically necessary by payer", "Pull LCD/NCD policy; appeal with clinical notes or verify signed ABN.") }
+    else if code == "59" { ("Processed based on multiple or concurrent procedure rules", "Verify multiple-procedure 50% fee reduction math against payer contract.") }
+    else if code == "96" { ("Non-covered charge(s)", "Check benefit exclusions and patient ABN; bill patient only if contractually permitted.") }
+    else if code == "97" { ("Benefit for this service is included in payment/allowance for another service (bundled)", "Check NCCI PTP edits; write off if properly bundled or appeal with modifier 59/XE/25 if distinct.") }
+    else if code == "109" { ("Claim/service not covered by this payer/contractor (wrong payer)", "Identify correct payer ID / routing and resubmit to proper carrier.") }
+    else if code == "119" { ("Benefit maximum for this time period or occurrence has been reached", "Check annual visit/dollar cap on 271; bill secondary or patient.") }
+    else if code == "140" { ("Patient/Insured health identification number and name do not match", "Confirm exact subscriber spelling and ID number and resubmit.") }
+    else if code == "151" { ("Payment adjusted because payer deems information submitted does not support this many services (MUE)", "Review MUE daily unit limit; submit medical records if units were clinically valid.") }
+    else if code == "167" { ("This diagnosis is not covered", "Verify primary ICD-10-CM specificity (avoid unspecified codes) and resubmit if documented.") }
+    else if code == "197" { ("Precertification/authorization/notification absent", "Locate prior auth number and submit corrected claim, or request retro-authorization.") }
+    else if code == "204" { ("Service/equipment/drug is not covered under patient's current benefit plan", "Confirm plan benefit exclusion on 271; bill patient if allowed.") }
+    else if code == "222" { ("Exceeds contracted maximum number of hours/days/units by this provider", "Check MUE / daily unit cap and appeal with operative/clinical notes if appropriate.") }
+    else if code == "252" { ("An attachment/other documentation is required to adjudicate this claim", "Submit requested medical records / PWK attachment via payer portal or 275.") }
+    else if code == "253" { ("Sequestration: reduction in federal payment (Medicare 2%)", "Post mandatory 2% Medicare sequestration adjustment; do not bill patient.") }
+    else if code == "B7" { ("Provider not certified/eligible to be paid for this procedure/service", "Check provider credentialing, taxonomy code, and PECOS enrollment.") }
+    else { ("Claim Adjustment Reason Code ${code}", "Look up CARC ${code} alongside accompanying RARC remark codes and payer EOB.") }
+}
+
+pub fn translate_rarc(code: str) -> str {
+    if code == "N130" { "N130: Consult plan benefit documents for covered services." }
+    else if code == "M15" { "M15: Separately billed services/tests have been bundled as components of the same procedure." }
+    else if code == "MA130" { "MA130: Claim contains incomplete/invalid information; no appeal rights, submit a new claim." }
+    else if code == "M76" { "M76: Missing/incomplete/invalid diagnosis or condition." }
+    else if code == "N30" { "N30: Patient ineligible for this service." }
+    else if code == "N56" { "N56: Procedure code billed is not correct/valid for services billed or date of service." }
+    else if code == "N386" { "N386: Decision based on a National Coverage Determination (NCD)." }
+    else if code == "N479" { "N479: Missing Explanation of Benefits (COB) from primary payer." }
+    else if code == "N657" { "N657: Reimbursed according to applicable fee schedule / contracted rate." }
+    else { "${code}: Remittance Advice Remark Code ${code}" }
+}
+
+pub fn translate_eb_code(code: str) -> str {
+    if code == "1" { "Active Coverage" }
+    else if code == "2" { "Active - Full Risk Capitation" }
+    else if code == "6" { "Inactive" }
+    else if code == "A" { "Co-Insurance" }
+    else if code == "B" { "Co-Payment" }
+    else if code == "C" { "Deductible" }
+    else if code == "F" { "Limitations" }
+    else if code == "G" { "Out of Pocket (Stop Loss)" }
+    else if code == "I" { "Non-Covered" }
+    else if code == "R" { "Other or Additional Payer" }
+    else { "Benefit Code ${code}" }
+}
+
+pub fn translate_service_type(stc: str) -> str {
+    if stc == "30" { "Health Benefit Plan Coverage" }
+    else if stc == "1" { "Medical Care" }
+    else if stc == "2" { "Surgical" }
+    else if stc == "3" { "Consultation" }
+    else if stc == "4" { "Diagnostic X-Ray" }
+    else if stc == "5" { "Diagnostic Lab" }
+    else if stc == "33" { "Chiropractic" }
+    else if stc == "35" { "Dental Care" }
+    else if stc == "47" { "Hospital" }
+    else if stc == "48" { "Hospital - Inpatient" }
+    else if stc == "50" { "Hospital - Outpatient" }
+    else if stc == "86" { "Emergency Services" }
+    else if stc == "88" { "Pharmacy" }
+    else if stc == "98" { "Professional (Physician) Visit - Office" }
+    else if stc == "MH" { "Mental Health" }
+    else if stc == "UC" { "Urgent Care" }
+    else if stc.is_empty() { "General" }
+    else { "Service Type ${stc}" }
+}
+
+pub fn translate_time_period(tp: str) -> str {
+    if tp == "22" { "Service Year" }
+    else if tp == "23" { "Calendar Year" }
+    else if tp == "24" { "Year to Date" }
+    else if tp == "25" { "Contract" }
+    else if tp == "27" { "Visit" }
+    else if tp == "29" { "Remaining" }
+    else if tp == "32" { "Lifetime" }
+    else { "" }
+}

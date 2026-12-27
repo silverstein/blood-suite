@@ -1,0 +1,176 @@
+namespace claimcheck
+
+test "CMS NPI Luhn 80840 check, ICD-10-CM syntax, and UB-04 revenue code validation" {
+    assert is_valid_npi("1234567893")
+    assert !is_valid_npi("1234567890")
+    assert !is_valid_npi("12345")
+    assert is_valid_icd10_x12("I10")
+    assert is_valid_icd10_x12("E119")
+    assert is_valid_icd10_x12("S52.501A")
+    assert !is_valid_icd10_x12("1234")
+    assert is_valid_revenue_code("0450")
+    assert is_valid_revenue_code("0300")
+    assert !is_valid_revenue_code("0000")
+    assert !is_valid_revenue_code("9999")
+    assert !is_valid_revenue_code("450")
+}
+
+test "integer-cent parser avoids floating-point drift" {
+    assert parse_cents("125.50") == .Some(12550i64)
+    assert parse_cents("0.01") == .Some(1i64)
+    assert parse_cents("40") == .Some(4000i64)
+    assert parse_cents("-19.99") == .Some(-1999i64)
+    assert parse_cents("12.345") == .None
+    assert format_cents(12505i64) == "125.05"
+}
+
+test "837P scrubber catches SNIP 3 imbalance, bad NPI, and NCCI bundling across expanded catalog" {
+    let r = scrub_x12(sample_mixed_837())
+    assert !r.ok
+    assert r.transaction_type == "837P"
+    assert r.claim_count == 2
+    assert r.error_count == 3
+    let saw_npi = false
+    let saw_bal = false
+    let saw_ncci = false
+    for i in 0..r.findings.len() {
+        let id = r.findings[i].rule_id
+        if id == "CMS-NPI-LUHN" { saw_npi = true }
+        else if id == "SNIP3-CLM-BALANCE" { saw_bal = true }
+        else if id == "CMS-NCCI-PTP" { saw_ncci = true }
+    }
+    assert saw_npi && saw_bal && saw_ncci
+
+    // Verify expanded NCCI pairs: colonoscopy 45380 + 45378 (never unbundle), MRI 70553 + 70551, CMP 80053 + 82947
+    assert check_ncci_pair("45380", "45378") is .Some((false, _))
+    assert check_ncci_pair("70553", "70551") is .Some((false, _))
+    assert check_ncci_pair("80053", "82947") is .Some((true, _))
+    assert mue_limit_for_cpt("45380") == .Some(1u64)
+    assert mue_limit_for_cpt("99285") == .Some(1u64)
+}
+
+test "837I institutional UB-04 scrubber validates SV2 revenue codes, TOB, NCCI, and SNIP 3 balance" {
+    let raw_837i = """
+ISA*00*          *00*          *ZZ*HOSPITAL01     *ZZ*PAYER01        *261227*1100*^*00501*000000101*0*P*:~
+GS*HC*HOSPITAL01*PAYER01*20261227*1100*101*X*005010X223A2~
+ST*837*0001*005010X223A2~
+BHT*0019*00*INST101*20261227*1100*CH~
+NM1*85*2*METRO GENERAL HOSPITAL*****XX*1234567893~
+CLM*INST-CLM-01*1850.00***13:A:1*Y*A*Y*I~
+HI*ABK:K5730~
+SV2*0450*HC:45380*1200.00*UN*1~
+SV2*0450*HC:45378*600.00*UN*1~
+SV2*9999**50.00*UN*1~
+SE*9*0001~
+GE*1*101~
+IEA*1*000000101~
+"""
+    let r = scrub_x12(raw_837i)
+    assert r.transaction_type == "837I"
+    assert !r.ok
+    assert r.claim_count == 1
+    assert r.total_billed_cents == 185000i64
+    let saw_rev = false
+    let saw_ncci = false
+    for i in 0..r.findings.len() {
+        if r.findings[i].rule_id == "CMS-837I-REVCODE" { saw_rev = true }
+        if r.findings[i].rule_id == "CMS-NCCI-PTP" { saw_ncci = true }
+    }
+    assert saw_rev && saw_ncci
+}
+
+test "835 remittance scrubber translates CARC, CAS groups, and RARC remark codes into plain English" {
+    let raw_835 = """
+ISA*00*          *00*          *ZZ*PAYER01        *ZZ*CLINIC01       *261227*1200*^*00501*000000042*0*P*:~
+GS*HP*PAYER01*CLINIC01*20261227*1200*1*X*005010X221A1~
+ST*835*0001~
+BPR*I*118.40*C*ACH*CCP*01*999999999*DA*123456*1512345678**01*888888888*DA*654321*20261227~
+TRN*1*TRACE000000042*1512345678~
+CLP*CLM-01*1*250.00*118.40*29.60*MC*ICN1~
+CAS*CO*45*102.00~
+CAS*PR*2*29.60~
+LQ*HE*N657~
+CLP*CLM-02*4*300.00*0.00*0.00*MC*ICN2~
+CAS*CO*97*300.00~
+LQ*HE*M15~
+SE*11*0001~
+GE*1*1~
+IEA*1*000000042~
+"""
+    let r = scrub_x12(raw_835)
+    assert r.ok
+    assert r.transaction_type == "835"
+    assert r.denials.len() == 3
+    assert r.denials[0].code == "45"
+    assert r.denials[0].explanation.contains("fee schedule")
+    assert r.denials[1].group == "PR"
+    assert r.denials[1].code == "2"
+    assert r.denials[2].code == "97"
+    assert r.denials[2].explanation.contains("bundled")
+    assert r.denials[2].remarks.len() == 1
+    assert r.denials[2].remarks[0].contains("M15")
+}
+
+test "271 eligibility decoder extracts active coverage, copay, deductible, coinsurance, and OOP max" {
+    let raw_271 = """
+ISA*00*          *00*          *ZZ*PAYER01        *ZZ*CLINIC01       *261227*0900*^*00501*000000271*0*P*:~
+GS*HB*PAYER01*CLINIC01*20261227*0900*271*X*005010X279A1~
+ST*271*0001*005010X279A1~
+BHT*0022*11*ELIG271*20261227*0900~
+NM1*PR*2*BLUE SHIELD PPO*****PI*00060~
+NM1*1P*2*ACME PRIMARY CARE*****XX*1234567893~
+NM1*IL*1*DOE*JANE****MI*XYZ987654321~
+DTP*291*D8*20261227~
+EB*1*IND*30**GOLD PPO PLAN*******Y~
+EB*B*IND*98**OFFICE VISIT*27*35.00*****Y~
+EB*C*IND*30**ANNUAL DEDUCTIBLE*23*1500.00*****Y~
+EB*A*IND*30**COINSURANCE*23**.20****Y~
+EB*G*IND*30**OUT OF POCKET MAX*23*6500.00*****Y~
+SE*12*0001~
+GE*1*271~
+IEA*1*000000271~
+"""
+    let r = scrub_x12(raw_271)
+    assert r.ok
+    assert r.transaction_type == "271"
+    assert r.eligibility is .Some(_)
+    if r.eligibility is .Some(el) {
+        assert el.payer_name == "BLUE SHIELD PPO"
+        assert el.subscriber_name == "JANE DOE"
+        assert el.subscriber_id == "XYZ987654321"
+        assert el.benefits.len() == 5
+        assert el.benefits[0].category == "Active Coverage"
+        assert el.benefits[1].category == "Co-Payment"
+        assert el.benefits[1].amount == "$35.00"
+        assert el.benefits[2].category == "Deductible"
+        assert el.benefits[2].amount == "$1500.00"
+        assert el.benefits[3].percent == "20%"
+        assert el.benefits[4].category == "Out of Pocket (Stop Loss)"
+    }
+}
+
+test "deterministic clearinghouse simulator produces SNIP-3-balanced 835 and catches tampered 835" {
+    let sim = simulate_clearinghouse(sample_mixed_837())
+    assert sim.accepted_999
+    assert sim.claims_accepted == 1
+    assert sim.claims_rejected == 1
+    assert sim.remit_835_balanced
+    assert sim.x12_835.contains("CAS*CO*16*300.00")
+    assert sim.x12_835.contains("CAS*CO*45*")
+
+    let tampered = sim.x12_835.replace("BPR*I*${sim.total_paid}", "BPR*I*0.01")
+    let bad_check = scrub_x12(tampered)
+    assert !bad_check.ok
+}
+
+test "pkg/verify exhaustively proves zero double-payment and exact cent conservation + mutation gate" {
+    let p = prove_claim_lifecycle()
+    assert p.proved
+    assert p.states > 10
+    assert p.mutants_caught == 2
+}
+
+test "claimcheck v0.2 MCP catalog builds cleanly with all 4 air-gapped tools" {
+    let _ = build_claimcheck_catalog()?
+    let _ = build_claimcheck_session()?
+}

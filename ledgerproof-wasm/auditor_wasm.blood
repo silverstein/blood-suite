@@ -1,0 +1,48 @@
+namespace ledgerproof
+
+// Freestanding zero-import WebAssembly entrypoint for LedgerProof SEC XBRL / iXBRL Auditor.
+
+fn decode_utf8_lossy(data: [u8]) -> str {
+    let strict = try std.text.from_utf8_slice(data)
+    if strict is .Ok(s) { return s }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let b = data[i]
+        if b == 9u8 || b == 10u8 || b == 13u8 || (b >= 32u8 && b <= 126u8) {
+            out.push_byte(b)
+        } else if b != 0u8 {
+            out.push_byte(32u8)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => " " }
+}
+
+fn write_out(s: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(s)
+    let n = if bytes.len() < out.len { bytes.len() } else { out.len }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+fn audit_impl(input: [u8], mut out: [u8]) -> u32 {
+    let rep = audit_filing_text(decode_utf8_lossy(input))
+    let json = std.json.encode<AuditReport>(rep)
+    write_out(json, mut out)
+}
+
+@export("ledgerproof_wasm_audit")
+pub fn ledgerproof_wasm_audit(input: [u8], mut out: [u8]) -> u32 {
+    audit_impl(input, mut out)
+}
+
+@export("ledgerproof_wasm_root")
+pub fn wasm_root(flag: u32) -> u32 {
+    if flag == 0x4c45_4447 {
+        let empty: [u8; 1] = [0u8]
+        let buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let _ = audit_impl(empty, mut buf)
+    }
+    0x4c45_4447
+}

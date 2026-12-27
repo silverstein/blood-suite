@@ -1,0 +1,8 @@
+Package {
+    name: "docket-wasm"
+    version: "0.3.0"
+    entry: "docket.wasm.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["docket_wasm_*"] }
+}

@@ -1,0 +1,25 @@
+Package {
+    name: "docket"
+    version: "0.4.0"
+    entry: "docket.main"
+    // Compile-time air-gap: no .Net, no .Process capability anywhere in the app or deps.
+    caps: [.Fs, .Stdio, .Env, .Clock]
+    test_caps: [.Fs, .Stdio, .Env, .Clock]
+    deps: [
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "verify", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

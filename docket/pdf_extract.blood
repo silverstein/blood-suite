@@ -1,0 +1,778 @@
+namespace docket
+
+// Pure-Blood PDF text extractor with `/ToUnicode` CMap decoding (bfchar/bfrange),
+// embedded TrueType/Type1 font support, and MacRoman/WinAnsi encoding decoding.
+// Runs with `caps: []` (zero FFI, zero subprocesses, 100% air-gapped).
+
+@derive(Copy, Eq)
+enum PdfEncoding {
+    Standard,
+    MacRoman,
+    WinAnsi,
+}
+
+struct FontEntry {
+    name: str
+    encoding: PdfEncoding
+    has_cmap: bool
+    cmap_1: Map<u32, str>
+    cmap_2: Map<u32, str>
+}
+
+fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return
+    }
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn push_single_byte_encoded(mut out: std.bytes.Bytes, b: u8, enc: PdfEncoding) {
+    if b >= 32u8 && b <= 126u8 {
+        out.push_byte(b)
+        return
+    }
+    if b == 9u8 || b == 10u8 || b == 13u8 {
+        out.push_byte(b)
+        return
+    }
+    match enc {
+        .MacRoman => {
+            // Common MacRoman legal/punctuation codepoints (dashes, smart quotes, section, bullet, nbsp).
+            match b {
+                0xA0u8 => out.push_str("†")
+                0xA4u8 => out.push_str("§")
+                0xA5u8 => out.push_str("•")
+                0xA6u8 => out.push_str("¶")
+                0xA9u8 => out.push_str("©")
+                0xAAu8 => out.push_str("™")
+                0xCAu8 => out.push_byte(32u8)
+                0xD0u8 => out.push_str("-")
+                0xD1u8 => out.push_str(" - ")
+                0xD2u8 | 0xD3u8 => out.push_byte(34u8)
+                0xD4u8 | 0xD5u8 => out.push_byte(39u8)
+                0xC9u8 => out.push_str("...")
+                _ => out.push_byte(32u8)
+            }
+        }
+        .WinAnsi => {
+            match b {
+                0x85u8 => out.push_str("...")
+                0x91u8 | 0x92u8 => out.push_byte(39u8)
+                0x93u8 | 0x94u8 => out.push_byte(34u8)
+                0x95u8 => out.push_str("•")
+                0x96u8 => out.push_str("-")
+                0x97u8 => out.push_str(" - ")
+                0xA0u8 => out.push_byte(32u8)
+                0xA7u8 => out.push_str("§")
+                0xA9u8 => out.push_str("©")
+                0xB6u8 => out.push_str("¶")
+                _ => if b >= 0xA0u8 { push_utf8_scalar(mut out, b.to_u32()) } else { out.push_byte(32u8) }
+            }
+        }
+        .Standard => {
+            if b >= 0xA0u8 {
+                push_utf8_scalar(mut out, b.to_u32())
+            } else {
+                out.push_byte(32u8)
+            }
+        }
+    }
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { .Some((b - 48u8).to_u32()) }
+    else if b >= 65u8 && b <= 70u8 { .Some((b - 55u8).to_u32()) }
+    else if b >= 97u8 && b <= 102u8 { .Some((b - 87u8).to_u32()) }
+    else { .None }
+}
+
+fn decode_hex_bytes(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let hi: Option<u32> = .None
+    for i in 0..raw.len() {
+        if hex_val(raw[i]) is .Some(v) {
+            if hi is .Some(h) {
+                out.push(((h << 4u32) | v).to_u8())
+                hi = .None
+            } else {
+                hi = .Some(v)
+            }
+        }
+    }
+    if hi is .Some(h) {
+        out.push((h << 4u32).to_u8())
+    }
+    out
+}
+
+fn utf16be_bytes_to_utf8(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        let u = (bytes[i].to_u32() << 8u32) | bytes[i + 1].to_u32()
+        i += 2
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1 < bytes.len() {
+            let lo = (bytes[i].to_u32() << 8u32) | bytes[i + 1].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                i += 2
+                let cp = 0x10000u32 + (((u - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                push_utf8_scalar(mut out, cp)
+                continue
+            }
+        }
+        push_utf8_scalar(mut out, u)
+    }
+    out.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+fn hex_slice_to_u32(bytes: [u8]) -> u32 {
+    let v: u32 = 0
+    for i in 0..bytes.len() {
+        v = (v << 8u32) | bytes[i].to_u32()
+    }
+    v
+}
+
+/// Extract the next `<HEX>` token starting at or after `pos`. Returns `(decoded_bytes, next_pos)`.
+fn next_cmap_hex(src: [u8], start: u64) -> Option<(Vec<u8>, u64)> {
+    let i = start
+    while i < src.len() && src[i] != 60u8 { i += 1 }
+    if i >= src.len() { return .None }
+    let j = i + 1
+    while j < src.len() && src[j] != 62u8 { j += 1 }
+    if j >= src.len() { return .None }
+    let hex_slice = src[(i + 1)..j]
+    .Some((decode_hex_bytes(hex_slice), j + 1))
+}
+
+/// Parse a PDF `/ToUnicode` CMap stream (`beginbfchar` and `beginbfrange` sections).
+pub fn parse_tounicode_cmap(cmap_bytes: [u8]) -> (Map<u32, str>, Map<u32, str>) {
+    let m1 = Map.new<u32, str>()
+    let m2 = Map.new<u32, str>()
+    let text = decode_text_lossy(cmap_bytes)
+    let lines = text.lines()
+    let mode: u8 = 0u8 // 0=none, 1=bfchar, 2=bfrange
+
+    for idx in 0..lines.len() {
+        let line = lines[idx].trim()
+        if line.contains("beginbfchar") {
+            mode = 1u8
+            continue
+        }
+        if line.contains("endbfchar") {
+            mode = 0u8
+            continue
+        }
+        if line.contains("beginbfrange") {
+            mode = 2u8
+            continue
+        }
+        if line.contains("endbfrange") {
+            mode = 0u8
+            continue
+        }
+        if mode == 1u8 {
+            let raw = std.bytes.of_str(line)
+            if next_cmap_hex(raw.view_of(), 0) is .Some((src_b, p1)) {
+                if next_cmap_hex(raw.view_of(), p1) is .Some((dst_b, _)) {
+                    let key = hex_slice_to_u32(src_b.view_of())
+                    let val = utf16be_bytes_to_utf8(dst_b.view_of())
+                    if src_b.len() <= 1 { m1.insert(key, val) } else { m2.insert(key, val) }
+                }
+            }
+        } else if mode == 2u8 {
+            let raw = std.bytes.of_str(line)
+            if next_cmap_hex(raw.view_of(), 0) is .Some((lo_b, p1)) {
+                if next_cmap_hex(raw.view_of(), p1) is .Some((hi_b, p2)) {
+                    let lo = hex_slice_to_u32(lo_b.view_of())
+                    let hi = hex_slice_to_u32(hi_b.view_of())
+                    let is_1 = lo_b.len() <= 1
+                    // Guard against pathological ranges in untrusted PDFs.
+                    let span = if hi >= lo { hi - lo } else { 0u32 }
+                    if span > 4096u32 { continue }
+                    // Check for array form `[ <u1> <u2> ... ]` vs single base `<base>`.
+                    let rest = raw.view_of()[p2..raw.len()]
+                    let is_arr = false
+                    for k in 0..rest.len() {
+                        if rest[k] == 91u8 { is_arr = true; break }
+                        if rest[k] == 60u8 { break }
+                    }
+                    if is_arr {
+                        let cur_pos = p2
+                        let code = lo
+                        while code <= hi {
+                            if next_cmap_hex(raw.view_of(), cur_pos) is .Some((dst_b, np)) {
+                                let val = utf16be_bytes_to_utf8(dst_b.view_of())
+                                if is_1 { m1.insert(code, val) } else { m2.insert(code, val) }
+                                cur_pos = np
+                                code += 1u32
+                            } else {
+                                break
+                            }
+                        }
+                    } else if next_cmap_hex(raw.view_of(), p2) is .Some((base_b, _)) {
+                        if base_b.len() >= 2 {
+                            let base_cp = hex_slice_to_u32(base_b.view_of())
+                            let off: u32 = 0u32
+                            while off <= span {
+                                let tmp = std.bytes.Bytes.with_capacity(4)
+                                push_utf8_scalar(mut tmp, base_cp + off)
+                                let s = tmp.to_str() catch { std.Malformed { .. } => "?" }
+                                if is_1 { m1.insert(lo + off, s) } else { m2.insert(lo + off, s) }
+                                off += 1u32
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (m1, m2)
+}
+
+fn stream_has_filter(data: [u8], doc: pdf.Doc, dict_id: pdf.ObjId, name: [u8], short_name: [u8]) -> bool {
+    let objstm = doc.objstm_pool.view_of()
+    let f_opt = pdf.dict_get(data, doc.arena, objstm, dict_id, std.bytes.of_str("Filter").view_of())
+    let f_id = match f_opt {
+        .Some(id) => id
+        .None => return false
+    }
+    if pdf.obj_is_name(data, doc.arena, objstm, f_id, name) || pdf.obj_is_name(data, doc.arena, objstm, f_id, short_name) {
+        return true
+    }
+    match pdf.arena_get(doc.arena, f_id) {
+        .Array { start, len } => {
+            let items = doc.arena.items()
+            for i in 0..len.to_u64() {
+                let it = items[start.to_u64() + i]
+                if pdf.obj_is_name(data, doc.arena, objstm, it, name) || pdf.obj_is_name(data, doc.arena, objstm, it, short_name) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+fn decode_pdf_stream(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Option<Vec<u8>> {
+    let resolved_res = try pdf.resolve_obj(data, mut doc, id)
+    let resolved = match resolved_res {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    match pdf.arena_get(doc.arena, resolved) {
+        .Stream { dict, data_src, data_start, data_len } => {
+            let src_slice = match data_src {
+                .Main => data
+                .ObjStm => doc.objstm_pool.view_of()
+                .Pool => doc.arena.pool()
+            }
+            if data_start + data_len > src_slice.len() { return .None }
+            let raw = src_slice[data_start..(data_start + data_len)]
+            let is_flate = stream_has_filter(
+                data,
+                doc,
+                dict,
+                std.bytes.of_str("FlateDecode").view_of(),
+                std.bytes.of_str("Fl").view_of(),
+            )
+            if is_flate {
+                let inf = try std.compress.deflate.inflate_zlib(
+                    raw,
+                    std.compress.deflate.Options { max_out: 33554432u64 },
+                )
+                match inf {
+                    .Ok(decoded) => .Some(decoded)
+                    .Err(_) => .None
+                }
+            } else {
+                let is_hex = stream_has_filter(
+                    data,
+                    doc,
+                    dict,
+                    std.bytes.of_str("ASCIIHexDecode").view_of(),
+                    std.bytes.of_str("AHx").view_of(),
+                )
+                if is_hex {
+                    .Some(decode_hex_bytes(raw))
+                } else {
+                    let out = Vec.with_capacity<u8>(raw.len())
+                    for i in 0..raw.len() { out.push(raw[i]) }
+                    .Some(out)
+                }
+            }
+        }
+        _ => .None
+    }
+}
+
+fn load_page_fonts(data: [u8], mut doc: pdf.Doc, page: pdf.PageInfo) -> Vec<FontEntry> {
+    let fonts: Vec<FontEntry> = []
+    let page_obj_res = try pdf.get_obj(data, mut doc, page.obj_num)
+    let page_obj = match page_obj_res {
+        .Ok(id) => id
+        .Err(_) => return fonts
+    }
+    let res_opt = pdf.dict_get(
+        data,
+        doc.arena,
+        doc.objstm_pool.view_of(),
+        page_obj,
+        std.bytes.of_str("Resources").view_of(),
+    )
+    let res_raw = match res_opt {
+        .Some(id) => id
+        .None => match page.inh_resources {
+            .Some(id) => id
+            .None => return fonts
+        }
+    }
+    let res_id_res = try pdf.resolve_obj(data, mut doc, res_raw)
+    let res_id = match res_id_res {
+        .Ok(id) => id
+        .Err(_) => return fonts
+    }
+    let font_dict_opt = pdf.dict_get(
+        data,
+        doc.arena,
+        doc.objstm_pool.view_of(),
+        res_id,
+        std.bytes.of_str("Font").view_of(),
+    )
+    let font_dict_raw = match font_dict_opt {
+        .Some(id) => id
+        .None => return fonts
+    }
+    let font_dict_res = try pdf.resolve_obj(data, mut doc, font_dict_raw)
+    let font_dict_id = match font_dict_res {
+        .Ok(id) => id
+        .Err(_) => return fonts
+    }
+
+    // Collect (name, font_obj_id) pairs first so `doc` can be mutated cleanly when resolving each font.
+    let pairs: Vec<(str, pdf.ObjId)> = []
+    match pdf.arena_get(doc.arena, font_dict_id) {
+        .Dict { start, len } => {
+            let entries = doc.arena.entries()
+            let pool = doc.arena.pool()
+            let objstm = doc.objstm_pool.view_of()
+            for i in 0..len.to_u64() {
+                let ent = entries[start.to_u64() + i]
+                let fname = pdf.span_to_str_lossy(data, pool, objstm, ent.key)
+                pairs.push((fname, ent.val))
+            }
+        }
+        _ => {}
+    }
+
+    for i in 0..pairs.len() {
+        let (fname, fref) = pairs[i]
+        let fobj_res = try pdf.resolve_obj(data, mut doc, fref)
+        let fobj = match fobj_res {
+            .Ok(id) => id
+            .Err(_) => continue
+        }
+        let enc = PdfEncoding.Standard
+        let enc_opt = pdf.dict_get(
+            data,
+            doc.arena,
+            doc.objstm_pool.view_of(),
+            fobj,
+            std.bytes.of_str("Encoding").view_of(),
+        )
+        if enc_opt is .Some(eid) {
+            let objstm = doc.objstm_pool.view_of()
+            if pdf.obj_is_name(data, doc.arena, objstm, eid, std.bytes.of_str("MacRomanEncoding").view_of()) {
+                enc = .MacRoman
+            } else if pdf.obj_is_name(data, doc.arena, objstm, eid, std.bytes.of_str("WinAnsiEncoding").view_of()) {
+                enc = .WinAnsi
+            }
+        }
+        let has_cmap = false
+        let m1 = Map.new<u32, str>()
+        let m2 = Map.new<u32, str>()
+        let tu_opt = pdf.dict_get(
+            data,
+            doc.arena,
+            doc.objstm_pool.view_of(),
+            fobj,
+            std.bytes.of_str("ToUnicode").view_of(),
+        )
+        if tu_opt is .Some(tu_ref) {
+            if decode_pdf_stream(data, mut doc, tu_ref) is .Some(cmap_bytes) {
+                let (c1, c2) = parse_tounicode_cmap(cmap_bytes.view_of())
+                m1 = move c1
+                m2 = move c2
+                has_cmap = m1.len() > 0 || m2.len() > 0
+            }
+        }
+        fonts.push(FontEntry {
+            name: fname.clone()
+            encoding: enc
+            has_cmap
+            cmap_1: move m1
+            cmap_2: move m2
+        })
+    }
+    fonts
+}
+
+fn find_font_idx(fonts: [FontEntry], name: str) -> Option<u64> {
+    for i in 0..fonts.len() {
+        if fonts[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn decode_glyph_bytes(bytes: [u8], fonts: [FontEntry], active_font: Option<u64>, mut out: std.bytes.Bytes) {
+    if active_font is .Some(fi) && fi < fonts.len() {
+        let f = fonts[fi]
+        if f.has_cmap {
+            if f.cmap_2.len() > 0 {
+                let i: u64 = 0
+                while i + 1 < bytes.len() {
+                    let code2 = (bytes[i].to_u32() << 8u32) | bytes[i + 1].to_u32()
+                    if f.cmap_2.get_view(code2) is .Some(s) {
+                        out.push_str(s)
+                        i += 2
+                    } else if f.cmap_1.get_view(bytes[i].to_u32()) is .Some(s1) {
+                        out.push_str(s1)
+                        i += 1
+                    } else {
+                        push_single_byte_encoded(mut out, bytes[i], f.encoding)
+                        i += 1
+                    }
+                }
+                if i < bytes.len() {
+                    if f.cmap_1.get_view(bytes[i].to_u32()) is .Some(s1) {
+                        out.push_str(s1)
+                    } else {
+                        push_single_byte_encoded(mut out, bytes[i], f.encoding)
+                    }
+                }
+                return
+            }
+            for i in 0..bytes.len() {
+                let code1 = bytes[i].to_u32()
+                if f.cmap_1.get_view(code1) is .Some(s) {
+                    out.push_str(s)
+                } else {
+                    push_single_byte_encoded(mut out, bytes[i], f.encoding)
+                }
+            }
+            return
+        }
+        for i in 0..bytes.len() {
+            push_single_byte_encoded(mut out, bytes[i], f.encoding)
+        }
+        return
+    }
+    for i in 0..bytes.len() {
+        push_single_byte_encoded(mut out, bytes[i], .Standard)
+    }
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 0u8
+}
+
+fn is_delim(b: u8) -> bool {
+    b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 47u8 || b == 37u8
+}
+
+/// Parse a PDF literal string `(...)` starting at the `(`. Returns `(raw_bytes, next_pos)`.
+fn parse_lit_string(src: [u8], start: u64) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let i = start + 1
+    let depth: u64 = 1
+    while i < src.len() && depth > 0 {
+        let b = src[i]
+        if b == 92u8 && i + 1 < src.len() {
+            let nx = src[i + 1]
+            if nx == 110u8 { out.push(10u8); i += 2 }
+            else if nx == 114u8 { out.push(13u8); i += 2 }
+            else if nx == 116u8 { out.push(9u8); i += 2 }
+            else if nx == 98u8 { out.push(8u8); i += 2 }
+            else if nx == 102u8 { out.push(12u8); i += 2 }
+            else if nx == 40u8 || nx == 41u8 || nx == 92u8 { out.push(nx); i += 2 }
+            else if nx == 10u8 { i += 2 }
+            else if nx == 13u8 {
+                i += 2
+                if i < src.len() && src[i] == 10u8 { i += 1 }
+            } else if nx >= 48u8 && nx <= 55u8 {
+                let val: u32 = (nx - 48u8).to_u32()
+                let k: u64 = 1
+                while k < 3 && i + 1 + k < src.len() {
+                    let c = src[i + 1 + k]
+                    if c >= 48u8 && c <= 55u8 {
+                        val = (val << 3u32) | (c - 48u8).to_u32()
+                        k += 1
+                    } else {
+                        break
+                    }
+                }
+                out.push((val & 0xFFu32).to_u8())
+                i += 1 + k
+            } else {
+                out.push(nx)
+                i += 2
+            }
+        } else if b == 40u8 {
+            depth += 1
+            out.push(b)
+            i += 1
+        } else if b == 41u8 {
+            depth -= 1
+            if depth > 0 { out.push(b) }
+            i += 1
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    (out, i)
+}
+
+/// Interpret a decoded PDF content stream and emit clean UTF-8 text.
+fn extract_content_stream(stream: [u8], fonts: [FontEntry], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let in_text = false
+    let active_font: Option<u64> = .None
+    let last_name = ""
+    let last_str: Vec<u8> = []
+    let has_last_str = false
+    let pending_array: Vec<(bool, Vec<u8>, i64)> = [] // (is_str, bytes, kern_num)
+    let has_array = false
+    let prev_y: Option<f64> = .None
+    let num_stack: Vec<f64> = []
+
+    while i < stream.len() {
+        let b = stream[i]
+        if is_ws(b) { i += 1; continue }
+        // Comment
+        if b == 37u8 {
+            while i < stream.len() && stream[i] != 10u8 && stream[i] != 13u8 { i += 1 }
+            continue
+        }
+        // Literal string (...)
+        if b == 40u8 {
+            let (sbytes, ni) = parse_lit_string(stream, i)
+            last_str = move sbytes
+            has_last_str = true
+            i = ni
+            continue
+        }
+        // Hex string <...> (skip dict << ... >>)
+        if b == 60u8 {
+            if i + 1 < stream.len() && stream[i + 1] == 60u8 {
+                i += 2
+                continue
+            }
+            let j = i + 1
+            while j < stream.len() && stream[j] != 62u8 { j += 1 }
+            let end = if j < stream.len() { j } else { stream.len() }
+            last_str = decode_hex_bytes(stream[(i + 1)..end])
+            has_last_str = true
+            i = if j < stream.len() { j + 1 } else { stream.len() }
+            continue
+        }
+        if b == 62u8 { i += 1; continue }
+        // Name /Foo
+        if b == 47u8 {
+            let j = i + 1
+            while j < stream.len() && !is_ws(stream[j]) && !is_delim(stream[j]) { j += 1 }
+            last_name = decode_text_lossy(stream[(i + 1)..j])
+            i = j
+            continue
+        }
+        // Array [...] (for TJ operator)
+        if b == 91u8 {
+            pending_array.clear()
+            has_array = true
+            i += 1
+            while i < stream.len() && stream[i] != 93u8 {
+                let c = stream[i]
+                if is_ws(c) { i += 1; continue }
+                if c == 40u8 {
+                    let (sb, ni) = parse_lit_string(stream, i)
+                    pending_array.push((true, move sb, 0i64))
+                    i = ni
+                } else if c == 60u8 {
+                    let j = i + 1
+                    while j < stream.len() && stream[j] != 62u8 { j += 1 }
+                    let end = if j < stream.len() { j } else { stream.len() }
+                    pending_array.push((true, decode_hex_bytes(stream[(i + 1)..end]), 0i64))
+                    i = if j < stream.len() { j + 1 } else { stream.len() }
+                } else {
+                    let j = i
+                    while j < stream.len() && !is_ws(stream[j]) && !is_delim(stream[j]) { j += 1 }
+                    let tok = decode_text_lossy(stream[i..j])
+                    let n_opt: Option<i64> = try std.num.parse_i64(tok)
+                    let kern = n_opt ?? 0i64
+                    pending_array.push((false, [], kern))
+                    i = if j > i { j } else { i + 1 }
+                }
+            }
+            if i < stream.len() && stream[i] == 93u8 { i += 1 }
+            continue
+        }
+        if b == 93u8 { i += 1; continue }
+
+        // Word: number or operator
+        let j = i
+        while j < stream.len() && !is_ws(stream[j]) && !is_delim(stream[j]) { j += 1 }
+        let word = decode_text_lossy(stream[i..j])
+        i = if j > i { j } else { i + 1 }
+
+        // Check numeric operand
+        let f_opt: Option<f64> = try std.num.parse_f64(word)
+        if f_opt is .Some(num) {
+            if num_stack.len() < 16 { num_stack.push(num) }
+            continue
+        }
+
+        if word == "BT" {
+            in_text = true
+            num_stack.clear()
+        } else if word == "ET" {
+            in_text = false
+            num_stack.clear()
+        } else if word == "Tf" {
+            active_font = find_font_idx(fonts, last_name)
+            num_stack.clear()
+        } else if word == "Tm" && in_text {
+            // Text matrix: a b c d tx ty Tm
+            if num_stack.len() >= 6 {
+                let ty = num_stack[num_stack.len() - 1]
+                if prev_y is .Some(py) {
+                    let dy = if py > ty { py - ty } else { ty - py }
+                    if dy > 18.0 {
+                        out.push_str("\n\n")
+                    } else if dy > 2.0 {
+                        out.push_byte(10u8)
+                    }
+                }
+                prev_y = .Some(ty)
+            }
+            num_stack.clear()
+        } else if (word == "Td" || word == "TD") && in_text {
+            if num_stack.len() >= 2 {
+                let dy_raw = num_stack[num_stack.len() - 1]
+                let dy = if dy_raw < 0.0 { 0.0 - dy_raw } else { dy_raw }
+                if dy > 18.0 { out.push_str("\n\n") }
+                else if dy > 2.0 { out.push_byte(10u8) }
+            }
+            num_stack.clear()
+        } else if word == "T*" && in_text {
+            out.push_byte(10u8)
+            num_stack.clear()
+        } else if (word == "Tj" || word == "'" || word == "\"") && in_text {
+            if word == "'" || word == "\"" { out.push_byte(10u8) }
+            if has_last_str {
+                decode_glyph_bytes(last_str.view_of(), fonts, active_font, mut out)
+                has_last_str = false
+            }
+            num_stack.clear()
+        } else if word == "TJ" && in_text {
+            if has_array {
+                for k in 0..pending_array.len() {
+                    let (is_s, sb, kern) = pending_array[k]
+                    if is_s {
+                        decode_glyph_bytes(sb.view_of(), fonts, active_font, mut out)
+                    } else if kern <= -140i64 {
+                        out.push_byte(32u8)
+                    }
+                }
+                has_array = false
+            }
+            num_stack.clear()
+        } else {
+            num_stack.clear()
+        }
+    }
+}
+
+fn normalize_extracted_pdf_text(raw: str) -> str {
+    // Collapse trailing line padding (e.g., Quartz Monaco space-padded lines) while keeping paragraph breaks.
+    let lines = raw.lines()
+    let cleaned: Vec<str> = []
+    let blank_run: u64 = 0
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.is_empty() {
+            blank_run += 1
+            if blank_run == 1 && cleaned.len() > 0 {
+                cleaned.push("")
+            }
+        } else {
+            blank_run = 0
+            cleaned.push(l)
+        }
+    }
+    std.text.join(cleaned, "\n").trim()
+}
+
+/// Full-featured pure-Blood PDF extractor supporting embedded TrueType/Type1 fonts,
+/// MacRoman/WinAnsi encodings, and `/ToUnicode` CMap tables.
+pub fn extract_pdf_rich(data: [u8], mut doc: pdf.Doc, pages: [pdf.PageInfo]) -> str {
+    let out = std.bytes.Bytes.new()
+    for p_idx in 0..pages.len() {
+        if p_idx > 0 { out.push_str("\n\n") }
+        let page = pages[p_idx]
+        let fonts = load_page_fonts(data, mut doc, page)
+        let page_obj_res = try pdf.get_obj(data, mut doc, page.obj_num)
+        let page_obj = match page_obj_res {
+            .Ok(id) => id
+            .Err(_) => continue
+        }
+        let contents_opt = pdf.dict_get(
+            data,
+            doc.arena,
+            doc.objstm_pool.view_of(),
+            page_obj,
+            std.bytes.of_str("Contents").view_of(),
+        )
+        let contents_raw = match contents_opt {
+            .Some(id) => id
+            .None => continue
+        }
+        let contents_res = try pdf.resolve_obj(data, mut doc, contents_raw)
+        let contents_id = match contents_res {
+            .Ok(id) => id
+            .Err(_) => continue
+        }
+        // `/Contents` can be a single Stream or an Array of Stream refs.
+        let stream_ids: Vec<pdf.ObjId> = []
+        match pdf.arena_get(doc.arena, contents_id) {
+            .Array { start, len } => {
+                let items = doc.arena.items()
+                for k in 0..len.to_u64() {
+                    stream_ids.push(items[start.to_u64() + k])
+                }
+            }
+            _ => stream_ids.push(contents_id)
+        }
+        for s_idx in 0..stream_ids.len() {
+            if decode_pdf_stream(data, mut doc, stream_ids[s_idx]) is .Some(decoded) {
+                extract_content_stream(decoded.view_of(), fonts.view_of(), mut out)
+            }
+        }
+    }
+    let raw = out.to_str() catch { std.Malformed { .. } => decode_text_lossy(out.view_of()) }
+    normalize_extracted_pdf_text(raw)
+}

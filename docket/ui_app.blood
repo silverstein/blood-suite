@@ -1,0 +1,681 @@
+namespace docket
+
+@derive(Copy, Eq)
+pub enum FilterTab {
+    All,
+    Responsive,
+    Privileged,
+    Issues,
+}
+
+@derive(Eq)
+pub enum UiMsg {
+    SetQuery(str),
+    ToggleRegex,
+    SelectTab(FilterTab),
+    SelectDoc(u64),
+    SetTag(ReviewTag),
+    OpenFolderDialog,
+    SwitchCase(str),
+    RevealSelected,
+    RunExport,
+    WriteExportToDisk,
+    RunVerify,
+    ClosePreview,
+}
+
+pub struct AppState {
+    pub vault: Vault
+    pub query: str
+    pub use_regex: bool
+    pub tab: FilterTab
+    pub hits: Vec<SearchHit>
+    pub selected_doc: Option<u64>
+    pub proof: FirewallProofSummary
+    pub last_export: Option<ProductionBundle>
+    pub show_export_preview: bool
+    pub bates_prefix: str
+    pub next_bates: u64
+    pub saved_cases: Vec<SavedCaseRow>
+    pub productions_count: u64
+    pub db_label: str
+    pub status_line: str
+}
+
+fn load_case_into_state(mut s: AppState, root: str) needs { std.sys.Fs, sql.Db } {
+    let v = ingest_folder(root)
+    let sync_res = try sync_vault_with_db(mut v)
+    let (prefix, next_b) = match sync_res {
+        .Ok(p) => p
+        .Err(_) => ("DOCKET", 1u64)
+    }
+    let cases_res = try list_saved_cases()
+    let cases = match cases_res {
+        .Ok(cs) => cs
+        .Err(_) => []
+    }
+    let prods_res = try list_case_productions(v.root)
+    let prods_len = match prods_res {
+        .Ok(ps) => ps.len()
+        .Err(_) => 0u64
+    }
+    let n_docs = v.docs.len()
+    let n_issues = v.issues.len()
+    s.vault = move v
+    s.bates_prefix = prefix
+    s.next_bates = next_b
+    s.saved_cases = move cases
+    s.productions_count = prods_len
+    s.show_export_preview = false
+    s.tab = .All
+    recompute_hits(mut s)
+    s.status_line = "Case synced to bsqlite | ${n_docs} docs | ${n_issues} alerts | next Bates ${pad_bates(s.bates_prefix, s.next_bates)}"
+}
+
+pub fn init_app_state(move vault: Vault, db_label: str) -> AppState needs { sql.Db } {
+    let sync_res = try sync_vault_with_db(mut vault)
+    let (prefix, next_b) = match sync_res {
+        .Ok(p) => p
+        .Err(_) => ("DOCKET", 1u64)
+    }
+    let cases_res = try list_saved_cases()
+    let cases = match cases_res {
+        .Ok(cs) => cs
+        .Err(_) => []
+    }
+    let prods_res = try list_case_productions(vault.root)
+    let prods_len = match prods_res {
+        .Ok(ps) => ps.len()
+        .Err(_) => 0u64
+    }
+    let proof = prove_firewall()
+    let hits = search_vault(vault, "", false, .None)
+    let first: Option<u64> = if hits.len() > 0 { .Some(hits[0].doc_index) } else { .None }
+    let n_docs = vault.docs.len()
+    let n_issues = vault.issues.len()
+    let next_label = pad_bates(prefix, next_b)
+    AppState {
+        vault
+        query: ""
+        use_regex: false
+        tab: .All
+        hits
+        selected_doc: first
+        proof
+        last_export: .None
+        show_export_preview: false
+        bates_prefix: prefix
+        next_bates: next_b
+        saved_cases: move cases
+        productions_count: prods_len
+        db_label: db_label.clone()
+        status_line: "Air-gapped | bsqlite ready | ${n_docs} docs | ${n_issues} alerts | next Bates ${next_label}"
+    }
+}
+
+fn filter_for_tab(tab: FilterTab) -> Option<ReviewTag> {
+    match tab {
+        .All | .Issues => .None
+        .Responsive => .Some(.Responsive)
+        .Privileged => .Some(.Privileged)
+    }
+}
+
+fn recompute_hits(mut s: AppState) {
+    s.hits = search_vault(s.vault, s.query, s.use_regex, filter_for_tab(s.tab))
+    if s.hits.len() > 0 {
+        let keep = false
+        if s.selected_doc is .Some(cur) {
+            for i in 0..s.hits.len() {
+                if s.hits[i].doc_index == cur { keep = true }
+            }
+        }
+        if !keep {
+            s.selected_doc = .Some(s.hits[0].doc_index)
+        }
+    } else {
+        s.selected_doc = .None
+    }
+}
+
+fn tag_badge_tone(tag: ReviewTag) -> ui.kit.BadgeTone {
+    match tag {
+        .Unreviewed => .Neutral
+        .Responsive => .Ok
+        .Privileged => .Danger
+        .Redacted => .Warn
+        .Withheld => .Danger
+    }
+}
+
+fn format_badge_tone(fmt: DocFormat) -> ui.kit.BadgeTone {
+    match fmt {
+        .Pdf => .Danger
+        .Docx => .Link
+        .Markdown => .Accent
+        .Text => .Neutral
+        .Email => .Warn
+        .Unsupported => .Neutral
+    }
+}
+
+fn issue_badge_tone(k: IssueKind) -> ui.kit.BadgeTone {
+    match k {
+        .SymlinkSkipped => .Danger
+        .UnreadableFile | .UnreadableDir | .NeedsOcr => .Warn
+        _ => .Neutral
+    }
+}
+
+fn tab_btn(active: bool) -> ui.kit.ButtonStyle {
+    ui.kit.ButtonStyle { kind: if active { .Primary } else { .Ghost }, size: .Sm, radius: 6.0, fill: true }
+}
+
+fn short_folder_name(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let p = parts[i].trim()
+        if !p.is_empty() { return p }
+    }
+    path.clone()
+}
+
+pub fn draw_app(s: AppState, mut v: ui.View<UiMsg>) {
+    let t = ui.Theme.dark()
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    let topbar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.xy(16.0, 12.0)
+    })
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.all(14.0)
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.all(14.0)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        corners: .Squircle
+        pad: ui.Insets.all(12.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let section_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text) })
+    let mono_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let accent_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.accent) })
+    let field_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12))
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.all(10.0)
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.18))
+        border_w: 1.0
+        border: .Some(t.accent)
+        radius: 8.0
+        pad: ui.Insets.all(10.0)
+    })
+
+    let n_resp: u64 = 0
+    let n_priv: u64 = 0
+    let n_red: u64 = 0
+    for i in 0..s.vault.docs.len() {
+        match s.vault.docs[i].tag {
+            .Responsive => n_resp += 1
+            .Privileged | .Withheld => n_priv += 1
+            .Redacted => n_red += 1
+            .Unreviewed => {}
+        }
+    }
+
+    v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        // Top Command Bar
+        v.row("topbar", ui.Box { h: .Hug, gap: 10.0, align: .Center, style: topbar_st }) { mut v =>
+            v.text("brand", "DOCKET", title_st)
+            ui.kit.badge(mut v, "airgap", "AIR-GAPPED", .Ok, .Dark)
+            ui.kit.button(
+                mut v,
+                "open_folder",
+                "Open Folder...",
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                .Dark,
+                .OpenFolderDialog,
+            )
+            v.field(
+                "search",
+                "Search provisions, clauses, or regex...",
+                s.query,
+                ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: field_st },
+                { move next => .SetQuery(move next) },
+            )
+            let regex_btn = ui.kit.ButtonStyle {
+                kind: if s.use_regex { .Primary } else { .Secondary }
+                size: .Sm
+                radius: 6.0
+            }
+            ui.kit.button(mut v, "regex_toggle", if s.use_regex { "Regex: ON" } else { "Regex: OFF" }, regex_btn, .Dark, .ToggleRegex)
+            ui.kit.button(
+                mut v,
+                "export_btn",
+                "Export .DAT/.OPT",
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 },
+                .Dark,
+                .RunExport,
+            )
+        }
+
+        // Main 3-column workstation
+        v.row("workspace", ui.Box { h: .Fill }) { mut v =>
+            // Left Sidebar: Views + Saved Cases (bsqlite) + Census + Formal Proof
+            v.col("sidebar", ui.Box { w: .Fixed(260.0), h: .Fill, gap: 12.0, style: sidebar_st }) { mut v =>
+                v.col("filters", ui.Box { gap: 5.0 }) { mut v =>
+                    v.text("f_hdr", "VIEWS", section_st)
+                    ui.kit.button(mut v, "tab_all", "All Documents (${s.vault.docs.len()})", tab_btn(s.tab == .All), .Dark, .SelectTab(.All))
+                    ui.kit.button(mut v, "tab_resp", "Responsive (${n_resp})", tab_btn(s.tab == .Responsive), .Dark, .SelectTab(.Responsive))
+                    ui.kit.button(mut v, "tab_priv", "Privileged (${n_priv})", tab_btn(s.tab == .Privileged), .Dark, .SelectTab(.Privileged))
+                    ui.kit.button(mut v, "tab_issues", "Census Alerts (${s.vault.issues.len()})", tab_btn(s.tab == .Issues), .Dark, .SelectTab(.Issues))
+                }
+
+                ui.kit.divider_h(mut v, "div_cases", .Dark)
+
+                v.col("cases_box", ui.Box { gap: 5.0 }) { mut v =>
+                    v.row("cs_hdr_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("cs_hdr", "SAVED CASES", section_st)
+                        v.space()
+                        ui.kit.badge(mut v, "db_b", "BSQLITE", .Link, .Dark)
+                    }
+                    let max_show = if s.saved_cases.len() < 4 { s.saved_cases.len() } else { 4u64 }
+                    for i in 0..max_show {
+                        let c = s.saved_cases[i]
+                        let is_cur = c.root_path == s.vault.root
+                        let label = "${short_folder_name(c.root_path)} (${c.doc_count})"
+                        ui.kit.button(
+                            mut v,
+                            "case_${i}",
+                            label,
+                            tab_btn(is_cur),
+                            .Dark,
+                            .SwitchCase(c.root_path.clone()),
+                        )
+                    }
+                    v.text("bates_next", "Next Bates: ${pad_bates(s.bates_prefix, s.next_bates)} (${s.productions_count} exports)", mono_st)
+                }
+
+                ui.kit.divider_h(mut v, "div1", .Dark)
+
+                v.col("census_box", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("c_hdr", "PRIVATE CENSUS", section_st)
+                    v.text("c_sup", "Supported: ${s.vault.census.supported_count} (${s.vault.total_pages} pages)", body_st)
+                    v.text("c_fmt", "PDF ${s.vault.census.pdf_count} | DOCX ${s.vault.census.docx_count} | TXT ${s.vault.census.txt_count} | MD ${s.vault.census.md_count}", mono_st)
+                    v.text("c_sym", "Symlinks refused: ${s.vault.census.symlinks_refused} | Dups: ${s.vault.duplicates_found}", mono_st)
+                    v.text("c_red", "Redacted: ${n_red} | Privileged: ${n_priv}", mono_st)
+                }
+
+                ui.kit.divider_h(mut v, "div2", .Dark)
+
+                v.col("verify_box", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+                    v.row("v_top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("v_hdr", "FIREWALL PROOF", section_st)
+                        v.space()
+                        ui.kit.badge(
+                            mut v,
+                            "v_badge",
+                            if s.proof.proved { "PROVED" } else { "UNPROVED" },
+                            if s.proof.proved { .Ok } else { .Danger },
+                            .Dark,
+                        )
+                    }
+                    v.text("v_stats", "${s.proof.states} states | ${s.proof.edges} edges", body_st)
+                    v.text("v_mut", "${s.proof.mutants_caught}/2 leak mutants caught", mono_st)
+                    ui.kit.button(
+                        mut v,
+                        "reverify",
+                        "Re-run Model Check",
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, fill: true },
+                        .Dark,
+                        .RunVerify,
+                    )
+                }
+            }
+
+            // Middle Column: Ranked Search Results OR Census Safety Alerts
+            v.col("list_col", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
+                if s.tab == .Issues {
+                    v.text("l_hdr", "CENSUS & EXTRACTION ALERTS (${s.vault.issues.len()})", section_st)
+                    v.scroll("issues_scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                        for i in 0..s.vault.issues.len() {
+                            let iss = s.vault.issues[i]
+                            v.col_ix(i, ui.Box { gap: 4.0, style: row_st }) { mut v =>
+                                v.row("ih", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                    ui.kit.badge(mut v, "ib", issue_label(iss.kind), issue_badge_tone(iss.kind), .Dark)
+                                    v.text("in", iss.name, body_st)
+                                }
+                                v.text("id", iss.detail, mono_st)
+                            }
+                        }
+                    }
+                } else {
+                    v.text("l_hdr", "RESULTS (${s.hits.len()})", section_st)
+                    v.scroll("hits_scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                        for i in 0..s.hits.len() {
+                            let h = s.hits[i]
+                            let doc = s.vault.docs[h.doc_index]
+                            let is_sel = match s.selected_doc {
+                                .Some(cur) => cur == h.doc_index
+                                .None => false
+                            }
+                            v.col_ix(i, ui.Box { gap: 6.0, style: if is_sel { row_sel_st } else { row_st } }) { mut v =>
+                                v.on_click(.SelectDoc(h.doc_index))
+                                v.row("top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                    ui.kit.badge(mut v, "fmt", format_label(doc.format), format_badge_tone(doc.format), .Dark)
+                                    ui.kit.badge(mut v, "tag", tag_label(doc.tag), tag_badge_tone(doc.tag), .Dark)
+                                    if h.same_paragraph {
+                                        ui.kit.badge(mut v, "prov", "1-PROVISION", .Accent, .Dark)
+                                    }
+                                    v.space()
+                                    v.text("pg", "${doc.pages}p", mono_st)
+                                }
+                                v.text("name", doc.name, body_st)
+                                v.text("snip", h.snippet, mono_st)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right Column: Document Reader + Tagging Controls OR Production Bundle Preview
+            v.col("inspector", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: panel_st }) { mut v =>
+                if s.show_export_preview && s.last_export is .Some(bundle) {
+                    v.row("exp_hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("et", "VERIFIED PRODUCTION BUNDLE", title_st)
+                        ui.kit.badge(mut v, "ef", "PRIVILEGE FIREWALL PASSED", .Ok, .Dark)
+                        v.space()
+                        ui.kit.button(mut v, "write_exp", "Write Files to Disk...", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .WriteExportToDisk)
+                        ui.kit.button(mut v, "close_exp", "Back to Document", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ClosePreview)
+                    }
+                    v.text(
+                        "exp_sum",
+                        "Produced: ${bundle.produced_docs} docs (${bundle.produced_pages} pages, ${bundle.first_bates}..${bundle.last_bates}) | Privilege Log: ${bundle.privileged_logged} | Unreviewed skipped: ${bundle.skipped_unreviewed}",
+                        accent_st,
+                    )
+                    v.scroll("exp_scroll", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                        v.col("dat_card", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+                            v.text("dh", "CONCORDANCE .DAT", section_st)
+                            v.text("db", bundle.dat_text, mono_st)
+                        }
+                        v.col("opt_card", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+                            v.text("oh", "OPTICON .OPT", section_st)
+                            v.text("ob", if bundle.opt_text.is_empty() { "(no producible documents tagged yet - mark docs Responsive or Redacted first)" } else { bundle.opt_text }, mono_st)
+                        }
+                        v.col("pl_card", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+                            v.text("ph", "PRIVILEGE LOG .CSV (NEVER EXPORTED TO .DAT/.OPT)", section_st)
+                            v.text("pb", bundle.priv_log_csv, mono_st)
+                        }
+                    }
+                } else if s.selected_doc is .Some(idx) && idx < s.vault.docs.len() {
+                    let doc = s.vault.docs[idx]
+                    v.row("doc_hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("dn", doc.name, title_st)
+                        ui.kit.badge(mut v, "df", format_label(doc.format), format_badge_tone(doc.format), .Dark)
+                        ui.kit.badge(mut v, "dt", tag_label(doc.tag), tag_badge_tone(doc.tag), .Dark)
+                        v.space()
+                        ui.kit.button(
+                            mut v,
+                            "reveal_btn",
+                            "Reveal in Finder",
+                            ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 },
+                            .Dark,
+                            .RevealSelected,
+                        )
+                    }
+                    v.text("dpath", "${doc.path} (${doc.bytes} bytes, ${doc.pages} pages, fnv64:${doc.hash_hex}, ${doc.note})", mono_st)
+
+                    v.row("tag_bar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("tl", "Tag (auto-saved):", section_st)
+                        ui.kit.button(mut v, "t_resp", "Responsive", ui.kit.ButtonStyle { kind: if doc.tag == .Responsive { .Primary } else { .Secondary }, size: .Sm }, .Dark, .SetTag(.Responsive))
+                        ui.kit.button(mut v, "t_priv", "Privileged", ui.kit.ButtonStyle { kind: if doc.tag == .Privileged { .Danger } else { .Secondary }, size: .Sm }, .Dark, .SetTag(.Privileged))
+                        ui.kit.button(mut v, "t_red", "Redacted", ui.kit.ButtonStyle { kind: if doc.tag == .Redacted { .Primary } else { .Secondary }, size: .Sm }, .Dark, .SetTag(.Redacted))
+                        ui.kit.button(mut v, "t_with", "Withheld", ui.kit.ButtonStyle { kind: if doc.tag == .Withheld { .Danger } else { .Secondary }, size: .Sm }, .Dark, .SetTag(.Withheld))
+                    }
+
+                    ui.kit.divider_h(mut v, "ddiv", .Dark)
+
+                    v.scroll("doc_body", ui.Box { h: .Fill, style: card_st }) { mut v =>
+                        let body_text = if doc.text.is_empty() { "(No extractable plain text - ${doc.note})" } else { doc.text }
+                        v.text("content", body_text, body_st)
+                    }
+                } else {
+                    v.col("empty", ui.Box { h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                        v.text("eh", "No document selected", title_st)
+                        v.text("es", "Click Open Folder... to choose a case folder, or clear your search filter.", mono_st)
+                    }
+                }
+            }
+        }
+
+        // Bottom Status Bar
+        v.row("footer", ui.Box { h: .Hug, align: .Center, style: topbar_st }) { mut v =>
+            v.text("status", s.status_line, mono_st)
+            v.space()
+            v.text("proof_bar", s.proof.summary, accent_st)
+        }
+    }
+}
+
+pub fn on_app(
+    mut s: AppState,
+    move msg: UiMsg,
+    move cmds: ui.Cmds<UiMsg>,
+) -> ui.Cmds<UiMsg> needs { std.sys.Fs, sql.Db, ui.desktop.Host } {
+    match msg {
+        .SetQuery(q) => {
+            s.query = q
+            s.show_export_preview = false
+            recompute_hits(mut s)
+        }
+        .ToggleRegex => {
+            s.use_regex = !s.use_regex
+            recompute_hits(mut s)
+        }
+        .SelectTab(t) => {
+            s.tab = t
+            s.show_export_preview = false
+            recompute_hits(mut s)
+        }
+        .SelectDoc(idx) => {
+            s.selected_doc = .Some(idx)
+            s.show_export_preview = false
+        }
+        .SetTag(new_tag) => {
+            if s.selected_doc is .Some(idx) && idx < s.vault.docs.len() {
+                s.vault.docs[idx].tag = new_tag
+                if new_tag == .Privileged || new_tag == .Withheld {
+                    s.vault.docs[idx].priv_reason = "Attorney-Client / Work Product"
+                } else {
+                    s.vault.docs[idx].priv_reason = ""
+                }
+                let save_res = try persist_doc_tag(
+                    s.vault.root,
+                    s.vault.docs[idx].path,
+                    new_tag,
+                    s.vault.docs[idx].priv_reason,
+                )
+                let saved_note = if save_res is .Ok(_) { "saved to bsqlite" } else { "in-memory only" }
+                s.status_line = "Tagged ${s.vault.docs[idx].name} as ${tag_label(new_tag)} (${saved_note})"
+                recompute_hits(mut s)
+            }
+        }
+        .OpenFolderDialog => {
+            let pick_res = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Choose a case folder for private census & search")
+                prompt: .Some("Open Case Folder")
+                directory: if s.vault.root.is_empty() { .None } else { .Some(s.vault.root.clone()) }
+                can_choose_files: false
+                can_choose_directories: true
+                allows_multiple: false
+            })
+            match pick_res {
+                .Ok(.Some(paths)) => {
+                    if paths.len() > 0 {
+                        load_case_into_state(mut s, paths[0].clone())
+                    }
+                }
+                .Ok(.None) => {
+                    s.status_line = "Folder selection cancelled"
+                }
+                .Err(_) => {
+                    s.status_line = "Native folder dialog unavailable in this environment"
+                }
+            }
+        }
+        .SwitchCase(root_path) => {
+            load_case_into_state(mut s, root_path)
+        }
+        .RevealSelected => {
+            if s.selected_doc is .Some(idx) && idx < s.vault.docs.len() {
+                let rev = try ui.desktop.reveal_file(s.vault.docs[idx].path)
+                s.status_line = match rev {
+                    .Ok(_) => "Revealed ${s.vault.docs[idx].name} in Finder"
+                    .Err(_) => "Could not reveal ${s.vault.docs[idx].name}"
+                }
+            }
+        }
+        .RunExport => {
+            let bundle = export_production(s.vault, s.bates_prefix, s.next_bates, "VOL001")
+            let val = validate_loadfiles(bundle.dat_text, bundle.opt_text)
+            if bundle.produced_docs > 0 {
+                let rec = try record_production_in_db(s.vault.root, s.bates_prefix, bundle)
+                if rec is .Ok(_) {
+                    s.next_bates = bundle.next_bates
+                    s.productions_count += 1
+                }
+            }
+            s.status_line = if val.ok {
+                "Production verified & recorded: ${bundle.produced_docs} docs (${bundle.first_bates}..${bundle.last_bates}), ${bundle.privileged_logged} isolated"
+            } else {
+                "Production preview (${bundle.produced_docs} docs, ${bundle.privileged_logged} privileged)"
+            }
+            s.last_export = .Some(move bundle)
+            s.show_export_preview = true
+        }
+        .WriteExportToDisk => {
+            if s.last_export is .Some(bundle) {
+                let pick_res = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Choose destination folder for production.dat, production.opt, and privilege_log.csv")
+                    prompt: .Some("Write Production Bundle")
+                    directory: if s.vault.root.is_empty() { .None } else { .Some(s.vault.root.clone()) }
+                    can_choose_files: false
+                    can_choose_directories: true
+                    allows_multiple: false
+                })
+                match pick_res {
+                    .Ok(.Some(dirs)) => {
+                        if dirs.len() > 0 {
+                            let out_dir = dirs[0].clone()
+                            let w_res = try {
+                                std.sys.Fs.make_dir_all(out_dir)?
+                                std.sys.write_text(std.path.join(out_dir, "production.dat"), bundle.dat_text)?
+                                std.sys.write_text(std.path.join(out_dir, "production.opt"), bundle.opt_text)?
+                                std.sys.write_text(std.path.join(out_dir, "privilege_log.csv"), bundle.priv_log_csv)?
+                                true
+                            }
+                            s.status_line = match w_res {
+                                .Ok(_) => "Wrote production.dat, production.opt, and privilege_log.csv to ${out_dir}"
+                                .Err(_) => "Failed writing production bundle to ${out_dir}"
+                            }
+                        }
+                    }
+                    .Ok(.None) => s.status_line = "Disk export cancelled"
+                    .Err(_) => s.status_line = "Native save dialog unavailable in this environment"
+                }
+            }
+        }
+        .RunVerify => {
+            s.proof = prove_firewall()
+            s.status_line = "Formal verification complete: ${s.proof.summary}"
+        }
+        .ClosePreview => {
+            s.show_export_preview = false
+        }
+    }
+    move cmds
+}
+
+pub fn run_ui(move vault: Vault, db_label: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, sql.Db } {
+    let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
+    defer r.close()
+    let s = init_app_state(move vault, db_label)
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "Docket - Local-First Verified E-Discovery", 1280.0, 780.0)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_app(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    let sink2 = on_app(mut s, move msg, move sink)
+                    pump = r.end_on_any(slot, move sink2)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}

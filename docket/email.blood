@@ -1,0 +1,140 @@
+namespace docket
+
+// Pure-Blood RFC 5322 `.eml` and `.mbox` email parser + thread normalizer (`caps: []`).
+
+pub struct EmailMessage {
+    pub from: str
+    pub to: str
+    pub date: str
+    pub subject: str
+    pub thread_key: str
+    pub message_id: str
+    pub in_reply_to: str
+    pub body: str
+}
+
+pub fn normalize_thread_subject(subj: str) -> str {
+    let s = subj.trim()
+    loop {
+        let lo = ascii_lower(s)
+        if lo.starts_with("re:") {
+            s = s[3..s.len()].trim()
+        } else if lo.starts_with("fwd:") {
+            s = s[4..s.len()].trim()
+        } else if lo.starts_with("fw:") {
+            s = s[3..s.len()].trim()
+        } else {
+            break
+        }
+    }
+    ascii_lower(s)
+}
+
+fn header_value(line: str, prefix_len: u64) -> str {
+    if line.len() <= prefix_len { return "" }
+    line[prefix_len..line.len()].trim()
+}
+
+pub fn parse_eml(raw_text: str) -> EmailMessage {
+    let from = ""
+    let to = ""
+    let date = ""
+    let subject = ""
+    let message_id = ""
+    let in_reply_to = ""
+    let body_lines: Vec<str> = []
+
+    let lines = raw_text.lines()
+    let in_headers = true
+    for i in 0..lines.len() {
+        let line = lines[i].replace("\r", "")
+        if in_headers {
+            if line.trim().is_empty() {
+                in_headers = false
+                continue
+            }
+            let lo = ascii_lower(line)
+            if lo.starts_with("from:") { from = header_value(line, 5) }
+            else if lo.starts_with("to:") { to = header_value(line, 3) }
+            else if lo.starts_with("date:") { date = header_value(line, 5) }
+            else if lo.starts_with("subject:") { subject = header_value(line, 8) }
+            else if lo.starts_with("message-id:") { message_id = header_value(line, 11) }
+            else if lo.starts_with("in-reply-to:") { in_reply_to = header_value(line, 12) }
+        } else {
+            body_lines.push(line)
+        }
+    }
+    let thread_key = normalize_thread_subject(subject)
+    EmailMessage {
+        from
+        to
+        date
+        subject
+        thread_key
+        message_id
+        in_reply_to
+        body: std.text.join(body_lines, "\n").trim()
+    }
+}
+
+/// Split an `.mbox` archive on `From ` envelope lines and parse each message.
+pub fn parse_mbox(raw_text: str) -> Vec<EmailMessage> {
+    let msgs: Vec<EmailMessage> = []
+    let lines = raw_text.lines()
+    let cur: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i].replace("\r", "")
+        if line.starts_with("From ") && cur.len() > 0 {
+            msgs.push(parse_eml(std.text.join(cur, "\n")))
+            cur.clear()
+        } else if !line.starts_with("From ") {
+            cur.push(line)
+        }
+    }
+    if cur.len() > 0 {
+        msgs.push(parse_eml(std.text.join(cur, "\n")))
+    }
+    msgs
+}
+
+pub fn format_email_for_vault(msg: EmailMessage) -> str {
+    let out = ""
+    if !msg.subject.is_empty() { out.push("Subject: ${msg.subject}\n") }
+    if !msg.from.is_empty() { out.push("From: ${msg.from}\n") }
+    if !msg.to.is_empty() { out.push("To: ${msg.to}\n") }
+    if !msg.date.is_empty() { out.push("Date: ${msg.date}\n") }
+    if !msg.thread_key.is_empty() { out.push("Thread: ${msg.thread_key}\n") }
+    out.push("\n")
+    out.push(msg.body)
+    out.trim()
+}
+
+pub fn extract_email_bytes(data: [u8]) -> ExtractResult {
+    let raw = decode_text_lossy(data)
+    if raw.starts_with("From ") {
+        let msgs = parse_mbox(raw)
+        if msgs.is_empty() {
+            return ExtractResult { ok: true, text: raw, pages: 1, note: "mbox (empty)" }
+        }
+        let threads = Set.new<str>()
+        let parts: Vec<str> = []
+        for i in 0..msgs.len() {
+            let m = msgs[i]
+            if !m.thread_key.is_empty() { let _ = threads.insert(m.thread_key.clone()) }
+            parts.push("--- Message ${i + 1} ---\n${format_email_for_vault(m)}")
+        }
+        let n_msgs = msgs.len()
+        let n_threads = threads.len()
+        return ExtractResult {
+            ok: true
+            text: std.text.join(parts, "\n\n")
+            pages: n_msgs
+            note: "mbox (${n_msgs} emails, ${n_threads} thread(s))"
+        }
+    }
+    let msg = parse_eml(raw)
+    let text = format_email_for_vault(msg)
+    let lines = text.lines().len()
+    let pages = if lines == 0 { 1u64 } else { (lines + 49u64) / 50u64 }
+    ExtractResult { ok: true, text, pages, note: "eml parsed" }
+}

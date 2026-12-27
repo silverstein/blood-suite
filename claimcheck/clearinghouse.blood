@@ -1,0 +1,164 @@
+namespace claimcheck
+
+// Deterministic Healthcare Clearinghouse Lifecycle Simulator (837P -> 999 -> 277CA -> 835).
+// Pure deterministic state transition: identical 837 input always yields byte-identical
+// 999, 277CA, and SNIP-3-balanced 835 responses for instant CI testing.
+
+@derive(std.Json)
+pub struct SimLifecycleResult {
+    pub accepted_999: bool
+    pub claims_accepted: u64
+    pub claims_rejected: u64
+    pub total_billed: str
+    pub total_paid: str
+    pub x12_999: str
+    pub x12_277ca: str
+    pub x12_835: str
+    pub remit_835_balanced: bool
+}
+
+fn fee_schedule_allowed_cents(cpt: str, charge_cents: i64) -> i64 {
+    // Deterministic Medicare-like allowed fee schedule (capped at billed charge).
+    let sched = if cpt == "99213" { 9200i64 }
+        else if cpt == "99214" { 13100i64 }
+        else if cpt == "99215" { 18300i64 }
+        else if cpt == "93000" { 1700i64 }
+        else if cpt == "80053" { 1450i64 }
+        else if cpt == "85025" { 1100i64 }
+        else if cpt == "36415" { 300i64 }
+        else { (charge_cents * 75i64) / 100i64 }
+    if sched < charge_cents { sched } else { charge_cents }
+}
+
+fn claim_has_error(report: ScrubReport, cid: str) -> Option<ScrubFinding> {
+    for i in 0..report.findings.len() {
+        let f = report.findings[i]
+        if f.severity == "ERROR" && f.claim_id == cid {
+            return .Some(ScrubFinding {
+                severity: f.severity.clone()
+                rule_id: f.rule_id.clone()
+                claim_id: f.claim_id.clone()
+                segment_index: f.segment_index
+                message: f.message.clone()
+            })
+        }
+    }
+    .None
+}
+
+fn build_envelope(tx_code: str, func_id: str, ctl: str, body_segs: [str]) -> str {
+    let seg_count = body_segs.len() + 2u64 // ST + body + SE
+    let all: Vec<str> = [
+        "ISA*00*          *00*          *ZZ*CLAIMCHECK     *ZZ*SUBMITTER      *261227*1200*^*00501*${ctl}*0*T*:",
+        "GS*${func_id}*CLAIMCHECK*SUBMITTER*20261227*1200*1*X*005010",
+        "ST*${tx_code}*0001",
+    ]
+    for i in 0..body_segs.len() {
+        all.push(body_segs[i].clone())
+    }
+    all.push("SE*${seg_count}*0001")
+    all.push("GE*1*1")
+    all.push("IEA*1*${ctl}")
+    let out = std.text.join(all, "~\n")
+    out.push("~")
+    out
+}
+
+pub fn simulate_clearinghouse(raw_837: str) -> SimLifecycleResult {
+    let ic = parse_x12(raw_837)
+    let report = scrub_x12(raw_837)
+    let claims = extract_837_claims(ic)
+    let ctl = if ic.isa_control.is_empty() { "000000001" } else { ic.isa_control.clone() }
+    let st_ctl = if ic.st_control.is_empty() { "0001" } else { ic.st_control.clone() }
+
+    // 1. Generate 999 Functional Acknowledgment
+    let env_ok = ic.parse_errors.is_empty()
+    let ack_code = if env_ok { "A" } else { "R" }
+    let segs_999: Vec<str> = [
+        "AK1*HC*${if ic.gs_control.is_empty() { "1" } else { ic.gs_control }}",
+        "AK2*837*${st_ctl}",
+        "IK5*${ack_code}",
+        "AK9*${ack_code}*1*1*${if env_ok { "1" } else { "0" }}",
+    ]
+    let x12_999 = build_envelope("999", "FA", ctl, segs_999.view_of())
+
+    // 2. Generate 277CA Claim Acknowledgment & 835 Remittance Advice
+    let segs_277: Vec<str> = [
+        "BHT*0085*08*SIM277*20261227*1200*TH",
+    ]
+    let segs_835: Vec<str> = []
+    let accepted: u64 = 0
+    let rejected: u64 = 0
+    let total_billed: i64 = 0
+    let total_paid: i64 = 0
+
+    let clp_segs: Vec<str> = []
+    for i in 0..claims.len() {
+        let c = claims[i]
+        total_billed += c.total_charge_cents
+        if !env_ok {
+            rejected += 1
+            segs_277.push("TRN*2*${c.claim_id}")
+            segs_277.push("STC*A7:21*20261227*U*${format_cents(c.total_charge_cents)}")
+            continue
+        }
+        if claim_has_error(report, c.claim_id) is .Some(err) {
+            rejected += 1
+            segs_277.push("TRN*2*${c.claim_id}")
+            segs_277.push("STC*A7:496*20261227*U*${format_cents(c.total_charge_cents)}")
+            // Denied claim on 835: paid = 0, full CO adjustment = billed -> exact SNIP 3 balance!
+            let carc = if err.rule_id.starts_with("CMS-NCCI") { "97" } else { "16" }
+            clp_segs.push("CLP*${c.claim_id}*4*${format_cents(c.total_charge_cents)}*0.00*0.00*MC*SIM${i + 1}")
+            clp_segs.push("CAS*CO*${carc}*${format_cents(c.total_charge_cents)}")
+        } else {
+            accepted += 1
+            segs_277.push("TRN*2*${c.claim_id}")
+            segs_277.push("STC*A1:19*20261227*WQ*${format_cents(c.total_charge_cents)}")
+
+            // Compute exact allowed, 20% coinsurance (PR*2), contractual write-off (CO*45), and payer paid!
+            let allowed: i64 = 0
+            for li in 0..c.lines.len() {
+                let ln = c.lines[li]
+                let line_allowed = fee_schedule_allowed_cents(ln.cpt, ln.charge_cents)
+                allowed += line_allowed
+            }
+            if allowed > c.total_charge_cents { allowed = c.total_charge_cents }
+            let co45 = c.total_charge_cents - allowed
+            let pr2 = (allowed * 20i64) / 100i64
+            let paid = allowed - pr2
+            total_paid += paid
+
+            clp_segs.push("CLP*${c.claim_id}*1*${format_cents(c.total_charge_cents)}*${format_cents(paid)}*${format_cents(pr2)}*MC*SIM${i + 1}")
+            if co45 > 0i64 {
+                clp_segs.push("CAS*CO*45*${format_cents(co45)}")
+            }
+            if pr2 > 0i64 {
+                clp_segs.push("CAS*PR*2*${format_cents(pr2)}")
+            }
+        }
+    }
+
+    segs_835.push("BPR*I*${format_cents(total_paid)}*C*ACH*CCP*01*999999999*DA*123456*1512345678**01*888888888*DA*654321*20261227")
+    segs_835.push("TRN*1*TRACE${ctl}*1512345678")
+    for k in 0..clp_segs.len() {
+        segs_835.push(clp_segs[k].clone())
+    }
+
+    let x12_277ca = build_envelope("277", "HN", ctl, segs_277.view_of())
+    let x12_835 = build_envelope("835", "HP", ctl, segs_835.view_of())
+
+    // Self-verify our own emitted 835 through the SNIP 3 scrubber!
+    let check_835 = scrub_x12(x12_835)
+
+    SimLifecycleResult {
+        accepted_999: env_ok
+        claims_accepted: accepted
+        claims_rejected: rejected
+        total_billed: format_cents(total_billed)
+        total_paid: format_cents(total_paid)
+        x12_999
+        x12_277ca
+        x12_835
+        remit_835_balanced: check_835.ok
+    }
+}

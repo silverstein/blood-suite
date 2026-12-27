@@ -1,0 +1,212 @@
+namespace claimcheck
+
+// Formal state-machine model of ClaimCheck's clearinghouse adjudication pipeline (`pkg/verify`).
+// Exhaustively explores every reachable sequence of claim submissions, duplicate resubmissions,
+// scrubbing, adjudication, and 835 payment emission to prove:
+//   1. Zero Double-Payment: no claim can ever be paid more than once.
+//   2. Zero Payment on Rejected Claim: a claim failing SNIP3/NCCI can never be paid.
+//   3. Exact Cent Conservation: every emitted 835 satisfies paid + co45 + pr2 == billed.
+
+/// Claim status per slot:
+///   0 = NotSubmitted
+///   1 = SubmittedClean
+///   2 = SubmittedInvalid (fails NCCI / SNIP 3)
+///   3 = Denied835
+///   4 = Paid835
+@derive(Copy, Eq, Hash)
+pub struct ClaimFlowState {
+    pub status: [u8; 2]
+    pub pay_count: [u8; 2]
+    pub invalid_paid: bool
+    pub balance_error: bool
+    pub billed_cents: i64
+    pub remitted_cents: i64
+    pub adj_cents: i64
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ClaimFlowAct {
+    SubmitClean(u8),
+    SubmitInvalid(u8),
+    ResubmitDuplicate(u8),
+    Adjudicate(u8),
+}
+
+@derive(Copy, Eq)
+pub enum ClaimFlowVariant {
+    Sound,
+    BugDoublePayOnResubmit,
+    BugCentRoundingLeak,
+}
+
+@derive(Copy)
+pub struct ClaimFlowSpec {
+    pub variant: ClaimFlowVariant
+}
+
+const CLAIM_BILLED: [i64; 2] = [20000i64, 15555i64]
+
+impl verify.Model<ClaimFlowState, ClaimFlowAct> for ClaimFlowSpec {
+    fn init(_m: Self, mut out: Vec<ClaimFlowState>) {
+        out.push(ClaimFlowState {
+            status: [0u8, 0u8]
+            pay_count: [0u8, 0u8]
+            invalid_paid: false
+            balance_error: false
+            billed_cents: 0i64
+            remitted_cents: 0i64
+            adj_cents: 0i64
+        })
+    }
+
+    fn actions(_m: Self, s: ClaimFlowState, mut out: Vec<ClaimFlowAct>) {
+        for i in 0..2u64 {
+            let idx = i.to_u8()
+            if s.status[i] == 0u8 {
+                out.push(.SubmitClean(idx))
+                out.push(.SubmitInvalid(idx))
+            } else if s.status[i] == 1u8 || s.status[i] == 2u8 {
+                out.push(.Adjudicate(idx))
+            } else if s.status[i] == 4u8 && s.pay_count[i] < 2u8 {
+                // Adversarial duplicate resubmission of an already-paid claim!
+                out.push(.ResubmitDuplicate(idx))
+            }
+        }
+    }
+
+    fn step(m: Self, s: ClaimFlowState, a: ClaimFlowAct) -> Option<ClaimFlowState> {
+        let next = s
+        match a {
+            .SubmitClean(i) => {
+                let idx = i.to_u64()
+                if next.status[idx] != 0u8 { return .None }
+                next.status[idx] = 1u8
+                .Some(next)
+            }
+            .SubmitInvalid(i) => {
+                let idx = i.to_u64()
+                if next.status[idx] != 0u8 { return .None }
+                next.status[idx] = 2u8
+                .Some(next)
+            }
+            .ResubmitDuplicate(i) => {
+                let idx = i.to_u64()
+                if next.status[idx] != 4u8 { return .None }
+                match m.variant {
+                    .BugDoublePayOnResubmit => {
+                        // Realistic clearinghouse bug: duplicate 837 resets status to SubmittedClean!
+                        next.status[idx] = 1u8
+                        .Some(next)
+                    }
+                    _ => {
+                        // Sound clearinghouse deduplicates by claim ID and keeps Paid835 untouched.
+                        .Some(next)
+                    }
+                }
+            }
+            .Adjudicate(i) => {
+                let idx = i.to_u64()
+                let st = next.status[idx]
+                if st != 1u8 && st != 2u8 { return .None }
+                let billed = CLAIM_BILLED[idx]
+                if st == 2u8 {
+                    next.status[idx] = 3u8
+                    next.billed_cents += billed
+                    next.adj_cents += billed
+                    .Some(next)
+                } else {
+                    let allowed = (billed * 80i64) / 100i64
+                    let co45 = billed - allowed
+                    let pr2 = (allowed * 20i64) / 100i64
+                    let paid = match m.variant {
+                        .BugCentRoundingLeak => allowed - pr2 - 1i64 // 1-cent rounding drift bug!
+                        _ => allowed - pr2
+                    }
+                    next.status[idx] = 4u8
+                    next.pay_count[idx] += 1u8
+                    next.billed_cents += billed
+                    next.remitted_cents += paid
+                    next.adj_cents += co45 + pr2
+                    if paid + co45 + pr2 != billed {
+                        next.balance_error = true
+                    }
+                    .Some(next)
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ClaimFlowState, mut broken: Vec<verify.FailureId>) {
+        for i in 0..2u64 {
+            if s.pay_count[i] > 1u8 {
+                broken.push(verify.FailureId.invariant("adjudicate", verify.FailureKind.Custom("double_payment")))
+            }
+        }
+        if s.invalid_paid {
+            broken.push(verify.FailureId.invariant("adjudicate", verify.FailureKind.Custom("paid_invalid_claim")))
+        }
+        if s.balance_error || (s.remitted_cents + s.adj_cents != s.billed_cents) {
+            broken.push(verify.FailureId.invariant("adjudicate", verify.FailureKind.Custom("snip3_balance_violation")))
+        }
+    }
+}
+
+impl verify.Named<ClaimFlowAct> for ClaimFlowSpec {
+    fn action_name(_m: Self, a: ClaimFlowAct) -> str {
+        match a {
+            .SubmitClean(_) => "submit_clean"
+            .SubmitInvalid(_) => "submit_invalid"
+            .ResubmitDuplicate(_) => "resubmit_duplicate"
+            .Adjudicate(_) => "adjudicate"
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct ClaimProofSummary {
+    pub proved: bool
+    pub states: u64
+    pub edges: u64
+    pub depth: u64
+    pub mutants_caught: u64
+    pub summary: str
+}
+
+pub fn prove_claim_lifecycle() -> ClaimProofSummary {
+    let sp = verify.spec<ClaimFlowSpec, ClaimFlowState, ClaimFlowAct>(ClaimFlowSpec { variant: .Sound })
+    let res = sp.try_explore(.{ name: "claimcheck_lifecycle", deadlock: false })
+
+    let m1 = verify.spec<ClaimFlowSpec, ClaimFlowState, ClaimFlowAct>(
+        ClaimFlowSpec { variant: .BugDoublePayOnResubmit }
+    ).try_explore(.{ name: "mutant_double_pay", deadlock: false }).verdict
+    let m2 = verify.spec<ClaimFlowSpec, ClaimFlowState, ClaimFlowAct>(
+        ClaimFlowSpec { variant: .BugCentRoundingLeak }
+    ).try_explore(.{ name: "mutant_cent_leak", deadlock: false }).verdict
+
+    let caught: u64 = 0
+    if verify.breaks("double_pay", m1, .{}) is .Caught { .. } { caught += 1 }
+    if verify.breaks("cent_leak", m2, .{}) is .Caught { .. } { caught += 1 }
+
+    match res.verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            ClaimProofSummary {
+                proved: true
+                states
+                edges
+                depth: depth.to_u64()
+                mutants_caught: caught
+                summary: "PROVED (${states} states, ${edges} edges, depth ${depth}; ${caught}/2 clearinghouse mutants caught)"
+            }
+        }
+        _ => {
+            ClaimProofSummary {
+                proved: false
+                states: 0
+                edges: 0
+                depth: 0
+                mutants_caught: caught
+                summary: "NOT PROVED"
+            }
+        }
+    }
+}

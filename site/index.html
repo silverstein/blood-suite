@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#090c12" />
+  <title>Blood Suite - Air-Gapped Open-Source Tools for Regulated Industries</title>
+  <meta name="description" content="Three compile-time air-gapped, formally verified, zero-upload WebAssembly tools written in Blood for Legal E-Discovery, Healthcare X12, and SEC EDGAR XBRL." />
+  <style>
+    :root {
+      --bg: #090c12;
+      --surface: #111622;
+      --surface-2: #171e2e;
+      --border: #232d42;
+      --border-hi: #3a4c6e;
+      --text: #f1f5fb;
+      --muted: #8f9db5;
+      --blue: #5b8cff;
+      --blue-bg: rgba(91, 140, 255, 0.14);
+      --purple: #a78bfa;
+      --purple-bg: rgba(167, 139, 250, 0.14);
+      --emerald: #10b981;
+      --emerald-bg: rgba(16, 185, 129, 0.14);
+      --ok: #22c55e;
+      --ok-bg: rgba(34, 197, 94, 0.13);
+      --radius: 16px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { -webkit-tap-highlight-color: transparent; background: var(--bg); overscroll-behavior-y: contain; }
+    body {
+      margin: 0; min-height: 100dvh;
+      background:
+        radial-gradient(900px 460px at 15% -10%, rgba(91, 140, 255, 0.12), transparent 60%),
+        radial-gradient(800px 420px at 85% 0%, rgba(16, 185, 129, 0.09), transparent 60%),
+        var(--bg);
+      color: var(--text); font: 15px/1.6 var(--sans);
+      padding: calc(24px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) calc(44px + env(safe-area-inset-bottom)) calc(18px + env(safe-area-inset-left));
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+
+    /* Nav */
+    .nav {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding-bottom: 20px; border-bottom: 1px solid var(--border); margin-bottom: 32px;
+    }
+    .nav-brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -0.01em; }
+    .logo-dot { width: 10px; height: 10px; border-radius: 50%; background: linear-gradient(135deg, #ef4444, #f97316); box-shadow: 0 0 12px rgba(239, 68, 68, 0.6); }
+    .nav-links { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .nav-btn {
+      display: inline-flex; align-items: center; gap: 6px; padding: 7px 13px; border-radius: 10px;
+      background: var(--surface); border: 1px solid var(--border); color: var(--text);
+      text-decoration: none; font-size: 13px; font-weight: 600; touch-action: manipulation;
+      transition: border-color 0.14s ease, background 0.14s ease, transform 0.08s ease;
+    }
+    .nav-btn:active { transform: scale(0.975); }
+    @media (hover: hover) and (pointer: fine) {
+      .nav-btn:hover { border-color: var(--border-hi); background: var(--surface-2); }
+    }
+
+    /* Hero */
+    .hero { margin-bottom: 34px; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px; border-radius: 999px;
+      background: var(--ok-bg); border: 1px solid rgba(34, 197, 94, 0.3); color: #86efac;
+      font-size: 12px; font-weight: 600; margin-bottom: 14px;
+    }
+    h1 {
+      margin: 0 0 12px; font-size: clamp(28px, 4.4vw, 44px); line-height: 1.12;
+      letter-spacing: -0.03em; font-weight: 800; max-width: 820px;
+    }
+    .lead { margin: 0; color: var(--muted); font-size: 16px; max-width: 760px; }
+
+    /* Stats Bar */
+    .stats {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 26px 0 32px;
+    }
+    @media (max-width: 760px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+    .stat {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 13px; padding: 14px 16px;
+    }
+    .stat-k { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .stat-v { font: 700 20px/1.25 var(--mono); margin-top: 4px; color: var(--text); }
+    .stat-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    /* Tool Cards */
+    .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 34px; }
+    @media (max-width: 960px) { .cards { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 20px; display: flex; flex-direction: column; justify-content: space-between; gap: 16px;
+      position: relative; overflow: hidden;
+    }
+    .card::before {
+      content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px;
+    }
+    .card.docket::before { background: var(--blue); }
+    .card.claimcheck::before { background: var(--purple); }
+    .card.ledgerproof::before { background: var(--emerald); }
+
+    .card-top { display: flex; flex-direction: column; gap: 10px; }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .card-title { margin: 0; font-size: 20px; font-weight: 750; letter-spacing: -0.02em; }
+    .sector {
+      font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; letter-spacing: 0.02em;
+    }
+    .sector.blue { background: var(--blue-bg); color: #a5c0ff; border: 1px solid rgba(91, 140, 255, 0.3); }
+    .sector.purple { background: var(--purple-bg); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.3); }
+    .sector.emerald { background: var(--emerald-bg); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); }
+    .replaces { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+    .desc { margin: 0; color: #cbd5e1; font-size: 13.5px; }
+
+    .specs {
+      list-style: none; padding: 0; margin: 4px 0 0; display: flex; flex-direction: column; gap: 6px;
+      font-size: 12.5px; color: var(--muted);
+    }
+    .specs li { display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid rgba(35, 45, 66, 0.65); padding-bottom: 5px; }
+    .specs li:last-child { border-bottom: none; padding-bottom: 0; }
+    .specs strong { color: var(--text); font-family: var(--mono); font-size: 12px; text-align: right; }
+
+    .card-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .cta {
+      flex: 1; text-align: center; text-decoration: none; padding: 10px 14px; border-radius: 10px;
+      font-size: 13px; font-weight: 700; touch-action: manipulation;
+      transition: filter 0.12s ease, transform 0.08s ease;
+    }
+    .cta:active { transform: scale(0.98); }
+    .cta.blue { background: var(--blue); color: #fff; }
+    .cta.purple { background: var(--purple); color: #1e1038; }
+    .cta.emerald { background: var(--emerald); color: #052e16; }
+    .cta.ghost { flex: 0 0 auto; background: #0c1018; border: 1px solid var(--border); color: var(--text); font-weight: 600; }
+    @media (hover: hover) and (pointer: fine) {
+      .cta:hover { filter: brightness(1.08); }
+      .cta.ghost:hover { border-color: var(--border-hi); background: var(--surface-2); filter: none; }
+    }
+
+    /* Why Blood Section */
+    .why {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 22px; margin-bottom: 28px;
+    }
+    .why h2 { margin: 0 0 14px; font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
+    .pillars { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+    @media (max-width: 720px) { .pillars { grid-template-columns: 1fr; } }
+    .pillar { background: #0c1018; border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .pillar h3 { margin: 0 0 6px; font-size: 14px; font-weight: 700; color: var(--text); }
+    .pillar p { margin: 0; font-size: 13px; color: var(--muted); }
+    code { font-family: var(--mono); font-size: 12px; color: #c7d2fe; }
+
+    .footer {
+      padding-top: 16px; border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      font-size: 12.5px; color: var(--muted);
+    }
+    .footer a { color: #a5c0ff; text-decoration: none; }
+    .footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="nav">
+      <div class="nav-brand">
+        <span class="logo-dot"></span>
+        <span>Blood Suite</span>
+      </div>
+      <div class="nav-links">
+        <a class="nav-btn" href="https://github.com/silverstein/blood-suite">GitHub (MIT)</a>
+        <a class="nav-btn" href="https://github.com/anomalyco/blood">Blood Language</a>
+      </div>
+    </header>
+
+    <section class="hero">
+      <div class="eyebrow">Compile-Time Air-Gapped &bull; Formally Verified &bull; Zero-Upload WebAssembly</div>
+      <h1>Open-source software that replaces six-figure compliance SaaS.</h1>
+      <p class="lead">Three standalone native binaries, MCP servers, and freestanding <code>wasm32</code> browser apps written in Blood. Legal privilege, HIPAA PHI, and pre-release SEC MNPI never leave your machine because the compiler forbids network capabilities.</p>
+    </section>
+
+    <section class="stats">
+      <div class="stat">
+        <div class="stat-k">WASM Host Imports</div>
+        <div class="stat-v">0</div>
+        <div class="stat-sub">Across all 3 browser tools</div>
+      </div>
+      <div class="stat">
+        <div class="stat-k">Network Capability</div>
+        <div class="stat-v">None</div>
+        <div class="stat-sub">Enforced in package.blood</div>
+      </div>
+      <div class="stat">
+        <div class="stat-k">Mutation Gates</div>
+        <div class="stat-v">6 / 6</div>
+        <div class="stat-sub">Exhaustive pkg/verify proofs</div>
+      </div>
+      <div class="stat">
+        <div class="stat-k">Browser Latency</div>
+        <div class="stat-v">&lt; 1 ms</div>
+        <div class="stat-sub">Exact integer-cent math</div>
+      </div>
+    </section>
+
+    <section class="cards">
+      <!-- DOCKET -->
+      <article class="card docket">
+        <div class="card-top">
+          <div class="card-head">
+            <h2 class="card-title">Docket v0.4</h2>
+            <span class="sector blue">Legal E-Discovery</span>
+          </div>
+          <div class="replaces">Replaces: Relativity, Everlaw, Logikcull</div>
+          <p class="desc">Local-first evidence vault, Relativity Concordance <code>.DAT</code> / Opticon <code>.OPT</code> validator, pure-Blood PDF CMap extractor, scanned-PDF OCR detector, Bates-stamped HTML sheets, and pre-production PII redaction gate.</p>
+          <ul class="specs">
+            <li><span>Capabilities</span><strong>[.Fs, .Stdio, .Env, .Clock]</strong></li>
+            <li><span>Formal Proof</span><strong>811 states, 6372 edges</strong></li>
+            <li><span>WASM Size</span><strong>129.9 KB raw (48.3 KB gz)</strong></li>
+            <li><span>MCP Server</span><strong>6 air-gapped tools</strong></li>
+          </ul>
+        </div>
+        <div class="card-actions">
+          <a class="cta blue" href="https://docket-wasm.vercel.app">Launch Docket WASM</a>
+          <a class="cta ghost" href="https://github.com/silverstein/blood-suite/tree/main/docket">Source</a>
+        </div>
+      </article>
+
+      <!-- CLAIMCHECK -->
+      <article class="card claimcheck">
+        <div class="card-top">
+          <div class="card-head">
+            <h2 class="card-title">ClaimCheck v0.2</h2>
+            <span class="sector purple">Healthcare X12</span>
+          </div>
+          <div class="replaces">Replaces: Clearinghouse Scrubbers &amp; Sandboxes</div>
+          <p class="desc">Zero-PHI scrubber for <code>837P</code>, <code>837I</code> (UB-04), <code>835</code> remittances, and <code>270</code>/<code>271</code> eligibility. 56 public Medicare NCCI edits, 45+ MUE limits, plain-English CARC/RARC denial translator, and deterministic <code>999</code>/<code>277CA</code>/<code>835</code> simulator.</p>
+          <ul class="specs">
+            <li><span>Capabilities</span><strong>[.Fs, .Stdio, .Env]</strong></li>
+            <li><span>Formal Proof</span><strong>25 states, 50 edges</strong></li>
+            <li><span>WASM Size</span><strong>232.1 KB raw (92.3 KB gz)</strong></li>
+            <li><span>MCP Server</span><strong>4 air-gapped tools</strong></li>
+          </ul>
+        </div>
+        <div class="card-actions">
+          <a class="cta purple" href="https://claimcheck-wasm.vercel.app">Launch ClaimCheck WASM</a>
+          <a class="cta ghost" href="https://github.com/silverstein/blood-suite/tree/main/claimcheck">Source</a>
+        </div>
+      </article>
+
+      <!-- LEDGERPROOF -->
+      <article class="card ledgerproof">
+        <div class="card-top">
+          <div class="card-head">
+            <h2 class="card-title">LedgerProof v0.1</h2>
+            <span class="sector emerald">SEC EDGAR XBRL</span>
+          </div>
+          <div class="replaces">Replaces: Workiva, ActiveDisclosure, Arelle</div>
+          <p class="desc">Zero-MNPI verifier for Inline XBRL (iXBRL), XBRL XML, Filing JSON, and Trial Balance CSVs. 26 SEC EFM &amp; FASB DQC arithmetic, sign-flip, EPS anti-dilution, and cross-statement cash tie-out rules in exact integer cents.</p>
+          <ul class="specs">
+            <li><span>Capabilities</span><strong>[.Fs, .Stdio, .Env]</strong></li>
+            <li><span>Formal Proof</span><strong>86 states, 147 edges</strong></li>
+            <li><span>WASM Size</span><strong>213.3 KB raw (76.1 KB gz)</strong></li>
+            <li><span>MCP Server</span><strong>4 air-gapped tools</strong></li>
+          </ul>
+        </div>
+        <div class="card-actions">
+          <a class="cta emerald" href="https://ledgerproof-wasm.vercel.app">Launch LedgerProof WASM</a>
+          <a class="cta ghost" href="https://github.com/silverstein/blood-suite/tree/main/ledgerproof">Source</a>
+        </div>
+      </article>
+    </section>
+
+    <section class="why">
+      <h2>Why Blood is unfair for bureaucratic and regulated software</h2>
+      <div class="pillars">
+        <div class="pillar">
+          <h3>1. Compile-Time Air-Gaps (caps)</h3>
+          <p>Capabilities are checked across the entire dependency graph in <code>package.blood</code>. Omitting <code>.Net</code> and <code>.Process</code> makes data exfiltration a compiler error instead of a privacy-policy promise.</p>
+        </div>
+        <div class="pillar">
+          <h3>2. Built-In Model Checking (pkg/verify)</h3>
+          <p>Privilege firewalls, zero double-payment adjudication, and double-entry balance-sheet &amp; cash-flow conservation are proved exhaustively with live mutation gates inside <code>blood test</code>.</p>
+        </div>
+        <div class="pillar">
+          <h3>3. Zero-Import Freestanding WASM</h3>
+          <p>The exact same Blood parsing and audit code compiles to tiny <code>wasm32-unknown-unknown</code> binaries with <code>0</code> JS host imports, so sensitive files never touch a server and require zero BAA.</p>
+        </div>
+        <div class="pillar">
+          <h3>4. Native Local MCP Servers (pkg/mcp)</h3>
+          <p>Each binary exposes structured JSON-RPC tools over stdio so Claude Code, Codex, and Cursor can audit cases, scrub claims, and check 10-K math locally without pasting raw documents into cloud APIs.</p>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <div>MIT Open Source &bull; Built in <a href="https://github.com/anomalyco/blood">Blood v0.0.23</a> &bull; Zero copyrighted third-party dictionaries bundled</div>
+      <div><a href="https://github.com/silverstein/blood-suite">github.com/silverstein/blood-suite</a></div>
+    </footer>
+  </div>
+</body>
+</html>

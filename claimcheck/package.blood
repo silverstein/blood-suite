@@ -1,0 +1,13 @@
+Package {
+    name: "claimcheck"
+    version: "0.2.0"
+    entry: "claimcheck.main"
+    // Compile-time air-gap: zero .Net, zero .Process (no PHI can ever leave the machine).
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "verify", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

@@ -1,0 +1,495 @@
+namespace ledgerproof
+
+// SEC EDGAR EFM & FASB Data Quality Committee (DQC) Financial Arithmetic & Sign Auditor (`caps: []`).
+// Zero floating-point drift: every balance sheet, income statement, cash flow, and cross-statement
+// reconciliation runs in exact signed integer cents (`i64`).
+
+@derive(std.Json)
+pub struct AuditFinding {
+    pub severity: str
+    pub rule_id: str
+    pub category: str
+    pub message: str
+    pub expected: str
+    pub actual: str
+    pub delta: str
+}
+
+@derive(std.Json)
+pub struct StatementSummary {
+    pub assets: str
+    pub liabilities: str
+    pub equity: str
+    pub revenue: str
+    pub net_income: str
+    pub operating_cf: str
+    pub ending_cash: str
+    pub bs_balanced: bool
+    pub cf_balanced: bool
+}
+
+@derive(std.Json)
+pub struct AuditReport {
+    pub ok: bool
+    pub format: str
+    pub entity: str
+    pub cik: str
+    pub form: str
+    pub period: str
+    pub facts_parsed: u64
+    pub rules_evaluated: u64
+    pub error_count: u64
+    pub warning_count: u64
+    pub summary: StatementSummary
+    pub findings: Vec<AuditFinding>
+}
+
+@derive(std.Json)
+pub struct DqcRuleSpec {
+    pub rule_id: str
+    pub category: str
+    pub severity: str
+    pub description: str
+}
+
+pub fn list_dqc_rules() -> Vec<DqcRuleSpec> {
+    [
+        DqcRuleSpec { rule_id: "EFM-BS-001", category: "Balance Sheet", severity: "ERROR", description: "Fundamental accounting equation: Assets == Liabilities + StockholdersEquity (exact cents)" },
+        DqcRuleSpec { rule_id: "EFM-BS-002", category: "Balance Sheet", severity: "ERROR", description: "Asset rollup: AssetsCurrent + AssetsNoncurrent == Assets" },
+        DqcRuleSpec { rule_id: "EFM-BS-003", category: "Balance Sheet", severity: "ERROR", description: "Liability rollup: LiabilitiesCurrent + LiabilitiesNoncurrent == Liabilities" },
+        DqcRuleSpec { rule_id: "EFM-BS-004", category: "Balance Sheet", severity: "ERROR", description: "Total Assets == LiabilitiesAndStockholdersEquity" },
+        DqcRuleSpec { rule_id: "EFM-IS-001", category: "Income Statement", severity: "ERROR", description: "Gross Profit identity: GrossProfit == Revenues - CostOfRevenue" },
+        DqcRuleSpec { rule_id: "EFM-IS-002", category: "Income Statement", severity: "ERROR", description: "Operating Income identity: OperatingIncomeLoss == GrossProfit - OperatingExpenses" },
+        DqcRuleSpec { rule_id: "EFM-IS-003", category: "Income Statement", severity: "ERROR", description: "Bottom-line Net Income: NetIncomeLoss == IncomeBeforeTaxes - IncomeTaxExpenseBenefit" },
+        DqcRuleSpec { rule_id: "EFM-IS-004", category: "EPS Arithmetic", severity: "ERROR", description: "Basic EPS * Basic Weighted Average Shares reconciles with NetIncomeLoss within $0.01/share rounding" },
+        DqcRuleSpec { rule_id: "EFM-CF-001", category: "Cash Flow", severity: "ERROR", description: "NetChangeInCash == OperatingCashFlow + InvestingCashFlow + FinancingCashFlow + FxEffectOnCash" },
+        DqcRuleSpec { rule_id: "EFM-CF-002", category: "Cash Flow", severity: "ERROR", description: "Cash roll-forward: EndingCash == BeginningCash + NetChangeInCash" },
+        DqcRuleSpec { rule_id: "EFM-XST-001", category: "Cross-Statement", severity: "ERROR", description: "Cash Flow EndingCash ties out exactly to Balance Sheet CashAndCashEquivalents" },
+        DqcRuleSpec { rule_id: "EFM-XST-002", category: "Cross-Statement", severity: "ERROR", description: "Cash Flow NetIncomeLoss ties out exactly to Income Statement NetIncomeLoss" },
+        DqcRuleSpec { rule_id: "DQC-0015-01", category: "Sign & Bounds", severity: "ERROR", description: "Assets must be non-negative" },
+        DqcRuleSpec { rule_id: "DQC-0015-02", category: "Sign & Bounds", severity: "ERROR", description: "AssetsCurrent must be non-negative" },
+        DqcRuleSpec { rule_id: "DQC-0015-03", category: "Sign & Bounds", severity: "ERROR", description: "CashAndCashEquivalents must be non-negative" },
+        DqcRuleSpec { rule_id: "DQC-0015-04", category: "Sign & Bounds", severity: "ERROR", description: "Revenues must be non-negative" },
+        DqcRuleSpec { rule_id: "DQC-0015-05", category: "Sign & Bounds", severity: "ERROR", description: "CostOfRevenue sign-flip check (debit expense entered negative)" },
+        DqcRuleSpec { rule_id: "DQC-0015-06", category: "Sign & Bounds", severity: "ERROR", description: "OperatingExpenses sign-flip check (debit expense entered negative)" },
+        DqcRuleSpec { rule_id: "DQC-0015-07", category: "Sign & Bounds", severity: "ERROR", description: "Liabilities and LiabilitiesCurrent must be non-negative" },
+        DqcRuleSpec { rule_id: "DQC-0015-08", category: "Sign & Bounds", severity: "ERROR", description: "WeightedAverageSharesBasic and Diluted must be positive" },
+        DqcRuleSpec { rule_id: "DQC-0015-09", category: "Subset Bounds", severity: "ERROR", description: "AssetsCurrent cannot exceed total Assets" },
+        DqcRuleSpec { rule_id: "DQC-0015-10", category: "Subset Bounds", severity: "ERROR", description: "LiabilitiesCurrent cannot exceed total Liabilities" },
+        DqcRuleSpec { rule_id: "DQC-0015-11", category: "Subset Bounds", severity: "ERROR", description: "CashAndCashEquivalents cannot exceed AssetsCurrent" },
+        DqcRuleSpec { rule_id: "DQC-0041-01", category: "EPS Anti-Dilution", severity: "ERROR", description: "When NetIncomeLoss > 0, DilutedEPS cannot exceed BasicEPS" },
+        DqcRuleSpec { rule_id: "DQC-0041-02", category: "Share Dilution", severity: "ERROR", description: "When NetIncomeLoss > 0, WeightedAverageSharesDiluted cannot be less than Basic shares" },
+        DqcRuleSpec { rule_id: "EFM-REQ-001", category: "Completeness", severity: "WARN", description: "Primary statement completeness check (Assets, Liabilities, StockholdersEquity, Revenues, NetIncomeLoss)" },
+    ]
+}
+
+fn find_fact(facts: [FilingFact], canonical: str) -> Option<i64> {
+    for i in 0..facts.len {
+        if facts[i].canonical == canonical {
+            return .Some(facts[i].cents)
+        }
+    }
+    .None
+}
+
+fn find_fact_in_stmt(facts: [FilingFact], canonical: str, stmt_hint: str) -> Option<i64> {
+    let lo_hint = ascii_lower_lp(stmt_hint)
+    for i in 0..facts.len {
+        if facts[i].canonical == canonical && ascii_lower_lp(facts[i].statement).contains(lo_hint) {
+            return .Some(facts[i].cents)
+        }
+    }
+    .None
+}
+
+fn opt_usd(v: Option<i64>) -> str {
+    match v {
+        .Some(c) => format_usd_exact(c)
+        .None => "n/a"
+    }
+}
+
+pub fn audit_filing_text(raw: str) -> AuditReport {
+    let parsed = parse_filing(raw)
+    let findings: Vec<AuditFinding> = []
+    let rules_eval: u64 = 0
+
+    for i in 0..parsed.parse_errors.len() {
+        findings.push(AuditFinding {
+            severity: "ERROR"
+            rule_id: "EFM-PARSE"
+            category: "Syntax"
+            message: parsed.parse_errors[i].clone()
+            expected: "valid numeric XBRL/JSON/CSV fact"
+            actual: "parse error"
+            delta: ""
+        })
+    }
+
+    let fv = parsed.facts.view_of()
+    let assets = find_fact(fv, "Assets")
+    let assets_cur = find_fact(fv, "AssetsCurrent")
+    let assets_non = find_fact(fv, "AssetsNoncurrent")
+    let cash = find_fact(fv, "CashAndCashEquivalents")
+    let liab = find_fact(fv, "Liabilities")
+    let liab_cur = find_fact(fv, "LiabilitiesCurrent")
+    let liab_non = find_fact(fv, "LiabilitiesNoncurrent")
+    let eq = find_fact(fv, "StockholdersEquity")
+    let liab_eq = find_fact(fv, "LiabilitiesAndStockholdersEquity")
+
+    let rev = find_fact(fv, "Revenues")
+    let cor = find_fact(fv, "CostOfRevenue")
+    let gp = find_fact(fv, "GrossProfit")
+    let opex = find_fact(fv, "OperatingExpenses")
+    let opin = find_fact(fv, "OperatingIncomeLoss")
+    let pre_tax = find_fact(fv, "IncomeBeforeTaxes")
+    let tax = find_fact(fv, "IncomeTaxExpenseBenefit")
+    let ni = find_fact(fv, "NetIncomeLoss")
+
+    let op_cf = find_fact(fv, "OperatingCashFlow")
+    let inv_cf = find_fact(fv, "InvestingCashFlow")
+    let fin_cf = find_fact(fv, "FinancingCashFlow")
+    let fx_cf = find_fact(fv, "FxEffectOnCash")
+    let net_chg = find_fact(fv, "NetChangeInCash")
+    let beg_cash = find_fact(fv, "BeginningCash")
+    let end_cash = find_fact(fv, "EndingCash")
+
+    let eps_basic = find_fact(fv, "EarningsPerShareBasic")
+    let eps_dil = find_fact(fv, "EarningsPerShareDiluted")
+    let sh_basic = find_fact(fv, "WeightedAverageSharesBasic")
+    let sh_dil = find_fact(fv, "WeightedAverageSharesDiluted")
+
+    let bs_balanced = true
+    let cf_balanced = true
+
+    // --- 1. BALANCE SHEET IDENTITIES ---
+    if assets is .Some(a) && liab is .Some(l) && eq is .Some(e) {
+        rules_eval += 1
+        let sum = l + e
+        if a != sum {
+            bs_balanced = false
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-BS-001"
+                category: "Balance Sheet"
+                message: "Balance sheet out of balance: Assets != Liabilities + StockholdersEquity"
+                expected: format_usd_exact(sum)
+                actual: format_usd_exact(a)
+                delta: format_usd_exact(a - sum)
+            })
+        }
+    }
+    if assets is .Some(a) && assets_cur is .Some(ac) && assets_non is .Some(an) {
+        rules_eval += 1
+        let sum = ac + an
+        if a != sum {
+            bs_balanced = false
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-BS-002"
+                category: "Balance Sheet"
+                message: "Assets rollup mismatch: AssetsCurrent + AssetsNoncurrent != Assets"
+                expected: format_usd_exact(sum)
+                actual: format_usd_exact(a)
+                delta: format_usd_exact(a - sum)
+            })
+        }
+    }
+    if liab is .Some(l) && liab_cur is .Some(lc) && liab_non is .Some(ln) {
+        rules_eval += 1
+        let sum = lc + ln
+        if l != sum {
+            bs_balanced = false
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-BS-003"
+                category: "Balance Sheet"
+                message: "Liabilities rollup mismatch: LiabilitiesCurrent + LiabilitiesNoncurrent != Liabilities"
+                expected: format_usd_exact(sum)
+                actual: format_usd_exact(l)
+                delta: format_usd_exact(l - sum)
+            })
+        }
+    }
+    if assets is .Some(a) && liab_eq is .Some(le) {
+        rules_eval += 1
+        if a != le {
+            bs_balanced = false
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-BS-004"
+                category: "Balance Sheet"
+                message: "Total Assets does not equal LiabilitiesAndStockholdersEquity"
+                expected: format_usd_exact(le)
+                actual: format_usd_exact(a)
+                delta: format_usd_exact(a - le)
+            })
+        }
+    }
+
+    // --- 2. INCOME STATEMENT IDENTITIES ---
+    if rev is .Some(r) && cor is .Some(c) && gp is .Some(g) {
+        rules_eval += 1
+        let exp = r - c
+        if g != exp {
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-IS-001"
+                category: "Income Statement"
+                message: "Gross Profit mismatch: Revenues - CostOfRevenue != GrossProfit (check for CostOfRevenue sign flip)"
+                expected: format_usd_exact(exp)
+                actual: format_usd_exact(g)
+                delta: format_usd_exact(g - exp)
+            })
+        }
+    }
+    if gp is .Some(g) && opex is .Some(ox) && opin is .Some(oi) {
+        rules_eval += 1
+        let exp = g - ox
+        if oi != exp {
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-IS-002"
+                category: "Income Statement"
+                message: "Operating Income mismatch: GrossProfit - OperatingExpenses != OperatingIncomeLoss"
+                expected: format_usd_exact(exp)
+                actual: format_usd_exact(oi)
+                delta: format_usd_exact(oi - exp)
+            })
+        }
+    }
+    if pre_tax is .Some(pt) && tax is .Some(tx) && ni is .Some(n) {
+        rules_eval += 1
+        let exp = pt - tx
+        if n != exp {
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-IS-003"
+                category: "Income Statement"
+                message: "Net Income mismatch: IncomeBeforeTaxes - IncomeTaxExpenseBenefit != NetIncomeLoss"
+                expected: format_usd_exact(exp)
+                actual: format_usd_exact(n)
+                delta: format_usd_exact(n - exp)
+            })
+        }
+    }
+    if eps_basic is .Some(eb) && sh_basic is .Some(sb) && ni is .Some(n) && sb > 0 {
+        rules_eval += 1
+        // sb is shares * 100, eb is cents/share -> (sb / 100) * eb = implied NetIncome in cents
+        let shares = sb / 100i64
+        let implied_ni_cents = shares * eb
+        let diff = if implied_ni_cents > n { implied_ni_cents - n } else { n - implied_ni_cents }
+        // Allow $0.01/share EPS rounding tolerance: 1 cent * shares
+        let tol = shares + 100i64
+        if diff > tol {
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-IS-004"
+                category: "EPS Arithmetic"
+                message: "Basic EPS * WeightedAverageSharesBasic does not reconcile with NetIncomeLoss (beyond $0.01/share rounding)"
+                expected: format_usd_exact(n)
+                actual: format_usd_exact(implied_ni_cents)
+                delta: format_usd_exact(implied_ni_cents - n)
+            })
+        }
+    }
+
+    // --- 3. CASH FLOW & CROSS-STATEMENT RECONCILIATION ---
+    if op_cf is .Some(op) && inv_cf is .Some(inv) && fin_cf is .Some(fin) && net_chg is .Some(nc) {
+        rules_eval += 1
+        let fx = fx_cf ?? 0i64
+        let exp = op + inv + fin + fx
+        if nc != exp {
+            cf_balanced = false
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-CF-001"
+                category: "Cash Flow"
+                message: "Cash flow components (Operating + Investing + Financing + FX) do not sum to NetChangeInCash"
+                expected: format_usd_exact(exp)
+                actual: format_usd_exact(nc)
+                delta: format_usd_exact(nc - exp)
+            })
+        }
+    }
+    if beg_cash is .Some(bc) && net_chg is .Some(nc) && end_cash is .Some(ec) {
+        rules_eval += 1
+        let exp = bc + nc
+        if ec != exp {
+            cf_balanced = false
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-CF-002"
+                category: "Cash Flow"
+                message: "Cash roll-forward break: BeginningCash + NetChangeInCash != EndingCash"
+                expected: format_usd_exact(exp)
+                actual: format_usd_exact(ec)
+                delta: format_usd_exact(ec - exp)
+            })
+        }
+    }
+    if cash is .Some(bs_cash) && end_cash is .Some(cf_end) {
+        rules_eval += 1
+        if bs_cash != cf_end {
+            cf_balanced = false
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-XST-001"
+                category: "Cross-Statement"
+                message: "Cross-statement break: Cash Flow EndingCash does not equal Balance Sheet CashAndCashEquivalents"
+                expected: format_usd_exact(bs_cash)
+                actual: format_usd_exact(cf_end)
+                delta: format_usd_exact(cf_end - bs_cash)
+            })
+        }
+    }
+    let ni_is = find_fact_in_stmt(fv, "NetIncomeLoss", "income")
+    let ni_cf = find_fact_in_stmt(fv, "NetIncomeLoss", "cash")
+    if ni_is is .Some(a) && ni_cf is .Some(b) {
+        rules_eval += 1
+        if a != b {
+            cf_balanced = false
+            findings.push(AuditFinding {
+                severity: "ERROR"
+                rule_id: "EFM-XST-002"
+                category: "Cross-Statement"
+                message: "Cross-statement break: Cash Flow NetIncomeLoss does not match Income Statement NetIncomeLoss"
+                expected: format_usd_exact(a)
+                actual: format_usd_exact(b)
+                delta: format_usd_exact(b - a)
+            })
+        }
+    }
+
+    // --- 4. FASB DQC SIGN-FLIP & SUBSET BOUNDS ---
+    if assets is .Some(a) {
+        rules_eval += 1
+        if a < 0 {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-01", category: "Sign & Bounds", message: "Assets cannot be negative", expected: ">= $0", actual: format_usd_exact(a), delta: "" })
+        }
+    }
+    if assets_cur is .Some(ac) {
+        rules_eval += 1
+        if ac < 0 {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-02", category: "Sign & Bounds", message: "AssetsCurrent cannot be negative", expected: ">= $0", actual: format_usd_exact(ac), delta: "" })
+        }
+    }
+    if cash is .Some(c) {
+        rules_eval += 1
+        if c < 0 {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-03", category: "Sign & Bounds", message: "CashAndCashEquivalents cannot be negative", expected: ">= $0", actual: format_usd_exact(c), delta: "" })
+        }
+    }
+    if rev is .Some(r) {
+        rules_eval += 1
+        if r < 0 {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-04", category: "Sign & Bounds", message: "Revenues cannot be negative (check XBRL sign attribute)", expected: ">= $0", actual: format_usd_exact(r), delta: "" })
+        }
+    }
+    if cor is .Some(c) {
+        rules_eval += 1
+        if c < 0 {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-05", category: "Sign & Bounds", message: "DQC-0015 Sign Flip: CostOfRevenue is a debit concept and must be reported positive in XBRL", expected: ">= $0", actual: format_usd_exact(c), delta: "" })
+        }
+    }
+    if opex is .Some(ox) {
+        rules_eval += 1
+        if ox < 0 {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-06", category: "Sign & Bounds", message: "DQC-0015 Sign Flip: OperatingExpenses is a debit concept and must be reported positive in XBRL", expected: ">= $0", actual: format_usd_exact(ox), delta: "" })
+        }
+    }
+    if liab is .Some(l) {
+        rules_eval += 1
+        if l < 0 {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-07", category: "Sign & Bounds", message: "Liabilities cannot be negative", expected: ">= $0", actual: format_usd_exact(l), delta: "" })
+        }
+    }
+    if sh_basic is .Some(sb) {
+        rules_eval += 1
+        if sb <= 0 {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-08", category: "Sign & Bounds", message: "WeightedAverageSharesBasic must be positive", expected: "> 0", actual: std.text.show(sb / 100i64), delta: "" })
+        }
+    }
+    if assets_cur is .Some(ac) && assets is .Some(a) {
+        rules_eval += 1
+        if ac > a {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-09", category: "Subset Bounds", message: "AssetsCurrent exceeds total Assets", expected: "<= ${format_usd_exact(a)}", actual: format_usd_exact(ac), delta: format_usd_exact(ac - a) })
+        }
+    }
+    if liab_cur is .Some(lc) && liab is .Some(l) {
+        rules_eval += 1
+        if lc > l {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-10", category: "Subset Bounds", message: "LiabilitiesCurrent exceeds total Liabilities", expected: "<= ${format_usd_exact(l)}", actual: format_usd_exact(lc), delta: format_usd_exact(lc - l) })
+        }
+    }
+    if cash is .Some(c) && assets_cur is .Some(ac) {
+        rules_eval += 1
+        if c > ac {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-11", category: "Subset Bounds", message: "CashAndCashEquivalents exceeds AssetsCurrent", expected: "<= ${format_usd_exact(ac)}", actual: format_usd_exact(c), delta: format_usd_exact(c - ac) })
+        }
+    }
+    if ni is .Some(n) && n > 0 && eps_basic is .Some(eb) && eps_dil is .Some(ed) {
+        rules_eval += 1
+        if ed > eb {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0041-01", category: "EPS Anti-Dilution", message: "Diluted EPS exceeds Basic EPS on a profitable filing (impossible under ASC 260)", expected: "<= ${format_usd_exact(eb)}", actual: format_usd_exact(ed), delta: format_usd_exact(ed - eb) })
+        }
+    }
+    if ni is .Some(n) && n > 0 && sh_basic is .Some(sb) && sh_dil is .Some(sd) {
+        rules_eval += 1
+        if sd < sb {
+            findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0041-02", category: "Share Dilution", message: "WeightedAverageSharesDiluted is less than Basic shares on a profitable filing", expected: ">= ${sb / 100i64}", actual: std.text.show(sd / 100i64), delta: "" })
+        }
+    }
+
+    // --- 5. PRIMARY COMPLETENESS WARNINGS ---
+    rules_eval += 1
+    let missing: Vec<str> = []
+    if assets is .None { missing.push("Assets") }
+    if liab is .None { missing.push("Liabilities") }
+    if eq is .None { missing.push("StockholdersEquity") }
+    if rev is .None { missing.push("Revenues") }
+    if ni is .None { missing.push("NetIncomeLoss") }
+    if !missing.is_empty() && parsed.facts.len() > 0 {
+        findings.push(AuditFinding {
+            severity: "WARN"
+            rule_id: "EFM-REQ-001"
+            category: "Completeness"
+            message: "Missing core primary statement US-GAAP concept(s): ${std.text.join(missing, ", ")}"
+            expected: "all 5 core statement anchors"
+            actual: "${5u64 - missing.len()} of 5 present"
+            delta: ""
+        })
+    }
+
+    let err_count: u64 = 0
+    let warn_count: u64 = 0
+    for i in 0..findings.len() {
+        if findings[i].severity == "ERROR" { err_count += 1 }
+        else { warn_count += 1 }
+    }
+
+    AuditReport {
+        ok: err_count == 0
+        format: parsed.format
+        entity: parsed.entity
+        cik: parsed.cik
+        form: parsed.form
+        period: parsed.period
+        facts_parsed: parsed.facts.len()
+        rules_evaluated: rules_eval
+        error_count: err_count
+        warning_count: warn_count
+        summary: StatementSummary {
+            assets: opt_usd(assets)
+            liabilities: opt_usd(liab)
+            equity: opt_usd(eq)
+            revenue: opt_usd(rev)
+            net_income: opt_usd(ni)
+            operating_cf: opt_usd(op_cf)
+            ending_cash: opt_usd(if end_cash is .Some(_) { end_cash } else { cash })
+            bs_balanced
+            cf_balanced
+        }
+        findings
+    }
+}

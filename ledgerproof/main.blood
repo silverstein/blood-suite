@@ -1,0 +1,302 @@
+namespace ledgerproof
+
+// LedgerProof CLI + 4-tool compile-time air-gapped MCP stdio server (`caps: [.Fs, .Stdio, .Env]`).
+
+priv const MCP_NAME: str = "ledgerproof"
+priv const MCP_VERSION: str = "0.1.0"
+
+priv const SCHEMA_AUDIT: str = r#"{"type":"object","properties":{"content":{"type":"string","description":"Raw SEC iXBRL HTML, XBRL XML, Filing JSON, or CSV statement text"}},"required":["content"]}"#
+priv const SCHEMA_RECONCILE: str = r#"{"type":"object","properties":{"assets":{"type":"string"},"liabilities":{"type":"string"},"equity":{"type":"string"},"revenues":{"type":"string"},"cost_of_revenue":{"type":"string"},"gross_profit":{"type":"string"},"operating_cf":{"type":"string"},"investing_cf":{"type":"string"},"financing_cf":{"type":"string"},"beginning_cash":{"type":"string"},"ending_cash":{"type":"string"},"bs_cash":{"type":"string"}}}"#
+priv const SCHEMA_EMPTY: str = r#"{"type":"object","properties":{}}"#
+
+@derive(std.Json)
+pub struct McpAuditArgs {
+    pub content: str
+}
+
+@derive(std.Json)
+pub struct McpReconcileArgs {
+    pub assets: str = ""
+    pub liabilities: str = ""
+    pub equity: str = ""
+    pub revenues: str = ""
+    pub cost_of_revenue: str = ""
+    pub gross_profit: str = ""
+    pub operating_cf: str = ""
+    pub investing_cf: str = ""
+    pub financing_cf: str = ""
+    pub beginning_cash: str = ""
+    pub ending_cash: str = ""
+    pub bs_cash: str = ""
+}
+
+@derive(std.Json)
+pub struct McpRulesOut {
+    pub total_rules: u64
+    pub rules: Vec<DqcRuleSpec>
+}
+
+pub fn sample_clean_10k_ixbrl() -> str {
+    """
+<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:us-gaap="http://fasb.org/us-gaap/2025">
+<body>
+  <ix:nonNumeric name="dei:EntityRegistrantName">APEX SEMICONDUCTOR CORP</ix:nonNumeric>
+  <ix:nonNumeric name="dei:EntityCentralIndexKey">0001842901</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentType">10-K</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentPeriodEndDate">FY2025</ix:nonNumeric>
+  <!-- Balance Sheet (in millions, scale="6") -->
+  <ix:nonFraction name="us-gaap:CashAndCashEquivalentsAtCarryingValue" contextRef="FY2025" unitRef="USD" scale="6">420.50</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsCurrent" contextRef="FY2025" unitRef="USD" scale="6">950.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsNoncurrent" contextRef="FY2025" unitRef="USD" scale="6">1,550.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Assets" contextRef="FY2025" unitRef="USD" scale="6">2,500.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesCurrent" contextRef="FY2025" unitRef="USD" scale="6">380.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesNoncurrent" contextRef="FY2025" unitRef="USD" scale="6">620.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Liabilities" contextRef="FY2025" unitRef="USD" scale="6">1,000.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:StockholdersEquity" contextRef="FY2025" unitRef="USD" scale="6">1,500.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesAndStockholdersEquity" contextRef="FY2025" unitRef="USD" scale="6">2,500.00</ix:nonFraction>
+  <!-- Income Statement -->
+  <ix:nonFraction name="us-gaap:Revenues" contextRef="FY2025" unitRef="USD" scale="6">1,800.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CostOfRevenue" contextRef="FY2025" unitRef="USD" scale="6">720.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:GrossProfit" contextRef="FY2025" unitRef="USD" scale="6">1,080.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:OperatingExpenses" contextRef="FY2025" unitRef="USD" scale="6">630.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:OperatingIncomeLoss" contextRef="FY2025" unitRef="USD" scale="6">450.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:IncomeBeforeTaxes" contextRef="FY2025" unitRef="USD" scale="6">450.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:IncomeTaxExpenseBenefit" contextRef="FY2025" unitRef="USD" scale="6">90.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetIncomeLoss" contextRef="FY2025" unitRef="USD" scale="6" statement="income">360.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfSharesOutstandingBasic" contextRef="FY2025" unitRef="shares" scale="6">100.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding" contextRef="FY2025" unitRef="shares" scale="6">105.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareBasic" contextRef="FY2025" unitRef="USD_per_share">3.60</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareDiluted" contextRef="FY2025" unitRef="USD_per_share">3.43</ix:nonFraction>
+  <!-- Cash Flow Statement -->
+  <ix:nonFraction name="us-gaap:NetIncomeLoss" contextRef="FY2025" unitRef="USD" scale="6" statement="cashflow">360.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:BeginningCash" contextRef="FY2025" unitRef="USD" scale="6">280.50</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInOperatingActivities" contextRef="FY2025" unitRef="USD" scale="6">410.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInInvestingActivities" contextRef="FY2025" unitRef="USD" scale="6" sign="-">195.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInFinancingActivities" contextRef="FY2025" unitRef="USD" scale="6" sign="-">75.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetChangeInCash" contextRef="FY2025" unitRef="USD" scale="6">140.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EndingCash" contextRef="FY2025" unitRef="USD" scale="6">420.50</ix:nonFraction>
+</body>
+</html>
+"""
+}
+
+pub fn sample_broken_s1_ixbrl() -> str {
+    """
+<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL">
+<body>
+  <ix:nonNumeric name="dei:EntityRegistrantName">MERIDIAN CLOUD HOLDINGS INC (PRE-IPO DRAFT)</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentType">S-1</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentPeriodEndDate">FY2025</ix:nonNumeric>
+  <ix:nonFraction name="us-gaap:CashAndCashEquivalentsAtCarryingValue" scale="6">84.20</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsCurrent" scale="6">140.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsNoncurrent" scale="6">210.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Assets" scale="6">351.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Liabilities" scale="6">150.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:StockholdersEquity" scale="6">200.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Revenues" scale="6">240.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CostOfRevenue" scale="6" sign="-">60.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:GrossProfit" scale="6">180.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetIncomeLoss" scale="6">25.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfSharesOutstandingBasic" scale="6">50.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding" scale="6">48.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareBasic">0.50</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareDiluted">0.52</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:BeginningCash" scale="6">50.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInOperatingActivities" scale="6">42.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInInvestingActivities" scale="6" sign="-">10.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInFinancingActivities" scale="6">0.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetChangeInCash" scale="6">32.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EndingCash" scale="6">82.00</ix:nonFraction>
+</body>
+</html>
+"""
+}
+
+pub fn build_ledgerproof_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let s_audit = mcp.Schema.parse(SCHEMA_AUDIT)?
+    let s_rec = mcp.Schema.parse(SCHEMA_RECONCILE)?
+    let s_rules = mcp.Schema.parse(SCHEMA_EMPTY)?
+    let s_ver = mcp.Schema.parse(SCHEMA_EMPTY)?
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new(
+            "ledgerproof_audit",
+            "Audit raw SEC iXBRL HTML, XBRL XML, Filing JSON, or CSV financial statements against 26 EFM & FASB DQC arithmetic, sign-flip, EPS, and cross-statement rules locally with zero MNPI upload.",
+            move s_audit,
+        ),
+        mcp.Tool.new(
+            "ledgerproof_reconcile",
+            "Check exact-cent balance sheet, gross profit, and cash flow tie-out identities from structured financial statement totals.",
+            move s_rec,
+        ),
+        mcp.Tool.new(
+            "ledgerproof_rules",
+            "List all 26 SEC EDGAR EFM and FASB DQC rules implemented by LedgerProof.",
+            move s_rules,
+        ),
+        mcp.Tool.new(
+            "ledgerproof_verify",
+            "Run Blood pkg/verify exhaustive BFS formal proof + 2/2 mutation gate on the double-entry accounting & cash-flow conservation model.",
+            move s_ver,
+        ),
+    ])?
+}
+
+pub fn build_ledgerproof_session() -> mcp.Session fails { mcp.Error } {
+    let cat = build_ledgerproof_catalog()?
+    let cfg = mcp.Session.Config.new(MCP_NAME.clone(), MCP_VERSION.clone())
+    cfg.instructions = .Some("LedgerProof is a compile-time air-gapped (zero network) SEC EDGAR iXBRL/XBRL financial statement verifier in Blood.")
+    mcp.Session.new(move cfg, move cat)?
+}
+
+fn dispatch_tool(call: mcp.Tool.Call) -> mcp.Tool.Result {
+    if call.name == "ledgerproof_audit" {
+        match try call.decode<McpAuditArgs>() {
+            .Ok(a) => {
+                let rep = audit_filing_text(a.content)
+                mcp.Tool.Result.structured<AuditReport>(rep) catch {
+                    mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error("invalid args: ${bad.format()}")
+        }
+    } else if call.name == "ledgerproof_reconcile" {
+        match try call.decode<McpReconcileArgs>() {
+            .Ok(a) => {
+                let rows: Vec<str> = ["tag,value,unit"]
+                if !a.assets.is_empty() { rows.push("Assets,${a.assets},USD") }
+                if !a.liabilities.is_empty() { rows.push("Liabilities,${a.liabilities},USD") }
+                if !a.equity.is_empty() { rows.push("StockholdersEquity,${a.equity},USD") }
+                if !a.revenues.is_empty() { rows.push("Revenues,${a.revenues},USD") }
+                if !a.cost_of_revenue.is_empty() { rows.push("CostOfRevenue,${a.cost_of_revenue},USD") }
+                if !a.gross_profit.is_empty() { rows.push("GrossProfit,${a.gross_profit},USD") }
+                if !a.operating_cf.is_empty() { rows.push("OperatingCashFlow,${a.operating_cf},USD") }
+                if !a.investing_cf.is_empty() { rows.push("InvestingCashFlow,${a.investing_cf},USD") }
+                if !a.financing_cf.is_empty() { rows.push("FinancingCashFlow,${a.financing_cf},USD") }
+                if !a.beginning_cash.is_empty() { rows.push("BeginningCash,${a.beginning_cash},USD") }
+                if !a.ending_cash.is_empty() { rows.push("EndingCash,${a.ending_cash},USD") }
+                if !a.bs_cash.is_empty() { rows.push("CashAndCashEquivalents,${a.bs_cash},USD") }
+                let rep = audit_filing_text(std.text.join(rows, "\n"))
+                mcp.Tool.Result.structured<AuditReport>(rep) catch {
+                    mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error("invalid args: ${bad.format()}")
+        }
+    } else if call.name == "ledgerproof_rules" {
+        let rules = list_dqc_rules()
+        let out = McpRulesOut { total_rules: rules.len(), rules }
+        mcp.Tool.Result.structured<McpRulesOut>(out) catch {
+            mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+        }
+    } else if call.name == "ledgerproof_verify" {
+        let p = prove_ledger()
+        mcp.Tool.Result.structured<LedgerProofSummary>(p) catch {
+            mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+        }
+    } else {
+        mcp.Tool.Result.error("unknown tool: ${call.name}")
+    }
+}
+
+fn print_report(r: AuditReport) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let status = if r.ok { "PASS" } else { "FAIL" }
+    std.sys.Stdio.write_out("=== LEDGERPROOF SEC XBRL AUDIT [${status}] ===\n")?
+    std.sys.Stdio.write_out("Entity: ${r.entity} | Form: ${r.form} | Period: ${r.period} | Format: ${r.format}\n")?
+    std.sys.Stdio.write_out("Facts: ${r.facts_parsed} | Rules evaluated: ${r.rules_evaluated} | Errors: ${r.error_count} | Warnings: ${r.warning_count}\n")?
+    std.sys.Stdio.write_out("Assets: ${r.summary.assets} | Liabilities: ${r.summary.liabilities} | Equity: ${r.summary.equity} | Rev: ${r.summary.revenue} | NI: ${r.summary.net_income}\n")?
+    for i in 0..r.findings.len() {
+        let f = r.findings[i]
+        let det = if !f.delta.is_empty() { " (expected ${f.expected}, actual ${f.actual}, delta ${f.delta})" } else { " (expected ${f.expected}, actual ${f.actual})" }
+        std.sys.Stdio.write_out("  [${f.severity}] ${f.rule_id} (${f.category}): ${f.message}${det}\n")?
+    }
+}
+
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        """
+LedgerProof v0.1 - Air-Gapped SEC EDGAR iXBRL / XBRL Financial Statement Verifier (Blood)
+Compile-time air-gapped: caps: [.Fs, .Stdio, .Env] (zero network, zero MNPI upload).
+
+Usage:
+  ledgerproof demo                Audit clean 10-K + defective pre-IPO S-1 + run pkg/verify proof
+  ledgerproof audit <file>        Audit any iXBRL HTML, XBRL XML, Filing JSON, or CSV locally
+  ledgerproof rules               Print all 26 SEC EFM & FASB DQC arithmetic/sign rules
+  ledgerproof verify              Run exhaustive pkg/verify double-entry formal proof + mutation gate
+  ledgerproof mcp                 Start air-gapped 4-tool MCP stdio server
+"""
+    )?
+}
+
+fn run_mcp() -> u8 needs { std.sys.Stdio } {
+    try {
+        let session = build_ledgerproof_session()?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(ev) {
+            match move ev {
+                .CallTool { call } => {
+                    let id = call.id
+                    let res = dispatch_tool(call)
+                    let _ = session.reply_tool(id, move res)
+                }
+                _ => ()
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("ledgerproof mcp error: ${message}"); 1u8 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("ledgerproof mcp stdio error: ${message}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            print_usage() catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "demo" {
+            let r1 = audit_filing_text(sample_clean_10k_ixbrl())
+            let r2 = audit_filing_text(sample_broken_s1_ixbrl())
+            let p = prove_ledger()
+            try {
+                print_report(r1)?
+                std.sys.Stdio.write_out("\n")?
+                print_report(r2)?
+                std.sys.Stdio.write_out("\n=== FORMAL DOUBLE-ENTRY PROOF (pkg/verify) ===\n${p.summary}\n")?
+            } catch { std.sys.IoError { .. } => return 1u8 }
+            return if r1.ok && !r2.ok && p.proved { 0u8 } else { 1u8 }
+        }
+        if cmd == "audit" && args.len() >= 2 {
+            let text = std.sys.Fs.read_text(args[1]) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("failed to read file"); return 1u8 }
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("file is not valid UTF-8"); return 1u8 }
+            }
+            let r = audit_filing_text(text)
+            print_report(r) catch { std.sys.IoError { .. } => return 1u8 }
+            return if r.ok { 0u8 } else { 1u8 }
+        }
+        if cmd == "rules" {
+            let rules = list_dqc_rules()
+            try {
+                std.sys.Stdio.write_out("=== LEDGERPROOF EFM & FASB DQC RULES (${rules.len()}) ===\n")?
+                for i in 0..rules.len() {
+                    let r = rules[i]
+                    std.sys.Stdio.write_out("  ${r.rule_id} [${r.severity}] (${r.category}): ${r.description}\n")?
+                }
+            } catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        if cmd == "verify" {
+            let p = prove_ledger()
+            std.sys.Stdio.write_out("${p.summary}\n") catch { std.sys.IoError { .. } => return 1u8 }
+            return if p.proved && p.mutants_caught == 2 { 0u8 } else { 1u8 }
+        }
+        if cmd == "mcp" {
+            return run_mcp()
+        }
+        print_usage() catch { std.sys.IoError { .. } => return 1u8 }
+        0u8
+    }
+}

@@ -1,0 +1,32 @@
+name: Blood Suite CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-all:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Clang, LLD, and Blood v0.0.23
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+      - name: Verify Native Packages (Docket, ClaimCheck, LedgerProof)
+        run: |
+          for pkg in docket claimcheck ledgerproof; do
+            echo "=== Native: $pkg ==="
+            (cd "$pkg" && blood check && blood lint && blood test && blood build -o "./$pkg")
+          done
+      - name: Verify Freestanding WASM Modules (Zero Host Imports)
+        run: |
+          (cd docket-wasm && blood check && blood lint && blood build docket.wasm.root --emit cdylib --target wasm32 -o ./docket_validator.wasm && node ./test_wasm.mjs)
+          (cd claimcheck-wasm && blood check && blood lint && blood build claimcheck.wasm_root --emit cdylib --target wasm32 -o ./claimcheck_scrubber.wasm && node ./test_wasm.mjs)
+          (cd ledgerproof-wasm && blood check && blood lint && blood build ledgerproof.wasm_root --emit cdylib --target wasm32 -o ./ledgerproof_auditor.wasm && node ./test_wasm.mjs)

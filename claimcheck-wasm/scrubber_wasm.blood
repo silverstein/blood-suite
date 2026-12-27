@@ -1,0 +1,53 @@
+namespace claimcheck
+
+// Freestanding zero-import WebAssembly Healthcare X12 (837P/835) Scrubber & Clearinghouse Simulator.
+// Runs 100% locally in the browser: zero PHI ever leaves the user's machine (no BAA required).
+
+fn decode_lossy(data: [u8]) -> str {
+    let strict = try std.text.from_utf8_slice(data)
+    if strict is .Ok(s) { return s }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let b = data[i]
+        if b == 9u8 || b == 10u8 || b == 13u8 || (b >= 32u8 && b <= 126u8) {
+            out.push_byte(b)
+        } else if b != 0u8 {
+            out.push_byte(32u8)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => " " }
+}
+
+fn write_str_to_out(s: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(s)
+    let n = if bytes.len() < out.len { bytes.len() } else { out.len }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_u32()
+}
+
+@export("claimcheck_wasm_scrub")
+pub fn claimcheck_wasm_scrub(x12: [u8], mut out: [u8]) -> u32 {
+    let report = scrub_x12(decode_lossy(x12))
+    let json = std.json.encode<ScrubReport>(report)
+    write_str_to_out(json, mut out)
+}
+
+@export("claimcheck_wasm_simulate")
+pub fn claimcheck_wasm_simulate(x12: [u8], mut out: [u8]) -> u32 {
+    let sim = simulate_clearinghouse(decode_lossy(x12))
+    let json = std.json.encode<SimLifecycleResult>(sim)
+    write_str_to_out(json, mut out)
+}
+
+@export("claimcheck_wasm_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x434c_4d31 {
+        let empty: [u8; 1] = [0u8]
+        let buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let _ = claimcheck_wasm_scrub(empty, mut buf)
+        let _ = claimcheck_wasm_simulate(empty, mut buf)
+    }
+    0x434c_4d31
+}

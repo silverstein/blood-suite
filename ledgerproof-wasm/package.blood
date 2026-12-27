@@ -1,0 +1,8 @@
+Package {
+    name: "ledgerproof_wasm"
+    version: "0.1.0"
+    entry: "ledgerproof.wasm_root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["ledgerproof_wasm_audit", "ledgerproof_wasm_root"] }
+}

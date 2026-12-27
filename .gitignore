@@ -1,0 +1,16 @@
+# Compiled binaries and local state
+docket/docket
+claimcheck/claimcheck
+ledgerproof/ledgerproof
+docket/Docket.app/Contents/MacOS/*
+*.wasm
+*.o
+*.a
+*.dylib
+*.db
+*.db-wal
+*.db-shm
+dist/
+.vercel/
+.blood/
+.DS_Store

@@ -1,0 +1,543 @@
+namespace claimcheck
+
+// Clean-room ANSI X12 interchange parser for healthcare 837P (Professional), 837I (Institutional),
+// 835 (Remittance Advice), and 270/271 (Eligibility Inquiry / Response).
+// Pure syntax and arithmetic only (zero ASC X12 copyrighted TR3 dictionaries bundled).
+
+pub struct X12Segment {
+    pub index: u64
+    pub tag: str
+    pub elements: Vec<str>
+}
+
+pub struct X12Interchange {
+    pub elem_sep: u8
+    pub sub_sep: u8
+    pub seg_term: u8
+    pub isa_control: str
+    pub gs_control: str
+    pub gs_version: str
+    pub st_code: str
+    pub st_control: str
+    pub st_impl: str
+    pub segments: Vec<X12Segment>
+    pub parse_errors: Vec<str>
+}
+
+pub struct ServiceLine837 {
+    pub seg_index: u64
+    pub revenue_code: str // populated on 837I (SV201)
+    pub cpt: str
+    pub modifiers: Vec<str>
+    pub charge_cents: i64
+    pub units: u64
+    pub diag_ptrs: str
+}
+
+pub struct Claim837 {
+    pub seg_index: u64
+    pub claim_id: str
+    pub is_institutional: bool
+    pub facility_tob: str // e.g. 11:A:1 or 131 on 837I
+    pub total_charge_cents: i64
+    pub billing_npi: str
+    pub rendering_npi: str
+    pub diagnoses: Vec<str>
+    pub lines: Vec<ServiceLine837>
+}
+
+pub struct CasAdj {
+    pub group: str
+    pub reason: str
+    pub amount_cents: i64
+}
+
+pub struct Claim835 {
+    pub seg_index: u64
+    pub claim_id: str
+    pub status_code: str
+    pub billed_cents: i64
+    pub paid_cents: i64
+    pub patient_resp_cents: i64
+    pub adjustments: Vec<CasAdj>
+    pub remarks: Vec<str>
+}
+
+pub struct Remit835 {
+    pub bpr_total_cents: i64
+    pub trace_number: str
+    pub claims: Vec<Claim835>
+}
+
+@derive(std.Json)
+pub struct EligibilityBenefit {
+    pub code: str
+    pub category: str
+    pub coverage_level: str
+    pub service_type: str
+    pub plan_description: str
+    pub period: str
+    pub amount: str
+    pub percent: str
+    pub in_network: str
+}
+
+@derive(std.Json)
+pub struct Eligibility27x {
+    pub kind: str // "270" or "271"
+    pub payer_name: str
+    pub provider_npi: str
+    pub subscriber_name: str
+    pub subscriber_id: str
+    pub trace_number: str
+    pub service_date: str
+    pub requested_service_types: Vec<str>
+    pub benefits: Vec<EligibilityBenefit>
+}
+
+/// Parse a dollar amount string (e.g. "125.50", "40", "-12.05") into exact integer cents.
+/// Avoids all floating-point rounding drift in financial balancing checks.
+pub fn parse_cents(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let neg = false
+    let start: u64 = 0
+    if s.byte(0) == 45u8 {
+        neg = true
+        start = 1
+    } else if s.byte(0) == 43u8 {
+        start = 1
+    }
+    if start >= s.len() { return .None }
+    let dollars: i64 = 0
+    let cents: i64 = 0
+    let frac_digits: u64 = 0
+    let seen_dot = false
+    let seen_digit = false
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == 46u8 {
+            if seen_dot { return .None }
+            seen_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            seen_digit = true
+            let d = (b - 48u8).to_i64()
+            if !seen_dot {
+                if dollars > 9_000_000_000i64 { return .None }
+                dollars = dollars * 10i64 + d
+            } else {
+                if frac_digits == 0 { cents = d * 10i64; frac_digits = 1 }
+                else if frac_digits == 1 { cents += d; frac_digits = 2 }
+                else if d != 0i64 { return .None }
+                else { frac_digits += 1 }
+            }
+        } else {
+            return .None
+        }
+    }
+    if !seen_digit { return .None }
+    let total = dollars * 100i64 + cents
+    .Some(if neg { 0i64 - total } else { total })
+}
+
+pub fn format_cents(cents: i64) -> str {
+    let neg = cents < 0i64
+    let abs_c = if neg { 0i64 - cents } else { cents }
+    let d = abs_c / 100i64
+    let c = abs_c % 100i64
+    let sign = if neg { "-" } else { "" }
+    let c_str = if c < 10i64 { "0${c}" } else { "${c}" }
+    "${sign}${d}.${c_str}"
+}
+
+pub fn format_usd(cents: i64) -> str {
+    let out = "$"
+    out.push(format_cents(cents))
+    out
+}
+
+fn byte_to_str(b: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(1)
+    buf.push_byte(b)
+    buf.to_str() catch { std.Malformed { .. } => "*" }
+}
+
+pub fn parse_x12(raw: str) -> X12Interchange {
+    let text = raw.trim()
+    let errs: Vec<str> = []
+    let segs: Vec<X12Segment> = []
+
+    let elem_sep: u8 = 42u8 // '*'
+    let sub_sep: u8 = 58u8  // ':'
+    let seg_term: u8 = 126u8 // '~'
+
+    if text.starts_with("ISA") && text.len() >= 106 {
+        elem_sep = text.byte(3)
+        sub_sep = text.byte(104)
+        seg_term = text.byte(105)
+    } else if text.starts_with("ISA") && text.len() >= 4 {
+        elem_sep = text.byte(3)
+        errs.push("ISA segment shorter than 106 bytes; falling back to default ':' and '~' delimiters")
+    } else {
+        errs.push("Missing ISA interchange header")
+    }
+
+    let term_s = byte_to_str(seg_term)
+    let elem_s = byte_to_str(elem_sep)
+    let raw_segs = text.split(term_s)
+
+    let isa_ctl = ""
+    let gs_ctl = ""
+    let gs_ver = ""
+    let st_code = ""
+    let st_ctl = ""
+    let st_impl = ""
+    let st_start_idx: Option<u64> = .None
+    let seen_se = false
+    let seen_ge = false
+    let seen_iea = false
+
+    let seg_idx: u64 = 0
+    for i in 0..raw_segs.len() {
+        let s = raw_segs[i].replace("\r", "").replace("\n", "").trim()
+        if s.is_empty() { continue }
+        let parts = s.split(elem_s)
+        if parts.is_empty() { continue }
+        let tag = parts[0].trim()
+        seg_idx += 1
+        let elems: Vec<str> = []
+        for k in 1..parts.len() {
+            elems.push(parts[k].trim())
+        }
+
+        if tag == "ISA" && elems.len() >= 13 {
+            isa_ctl = elems[12].clone()
+        } else if tag == "IEA" {
+            seen_iea = true
+            if elems.len() >= 2 && !isa_ctl.is_empty() && elems[1] != isa_ctl {
+                errs.push("IEA02 control number '${elems[1]}' does not match ISA13 '${isa_ctl}'")
+            }
+        } else if tag == "GS" && elems.len() >= 6 {
+            gs_ctl = elems[5].clone()
+            if elems.len() >= 8 { gs_ver = elems[7].clone() }
+        } else if tag == "GE" {
+            seen_ge = true
+            if elems.len() >= 2 && !gs_ctl.is_empty() && elems[1] != gs_ctl {
+                errs.push("GE02 control number '${elems[1]}' does not match GS06 '${gs_ctl}'")
+            }
+        } else if tag == "ST" && elems.len() >= 2 {
+            st_code = elems[0].clone()
+            st_ctl = elems[1].clone()
+            if elems.len() >= 3 { st_impl = elems[2].clone() }
+            st_start_idx = .Some(seg_idx)
+        } else if tag == "SE" {
+            seen_se = true
+            if elems.len() >= 2 {
+                if !st_ctl.is_empty() && elems[1] != st_ctl {
+                    errs.push("SE02 control number '${elems[1]}' does not match ST02 '${st_ctl}'")
+                }
+                if st_start_idx is .Some(st_i) {
+                    let actual_count = seg_idx - st_i + 1u64
+                    let decl: Option<u64> = try std.num.parse_u64(elems[0])
+                    if decl is .Some(dc) {
+                        if dc != actual_count {
+                            errs.push("SE01 segment count ${dc} does not match actual ST..SE count ${actual_count}")
+                        }
+                    } else {
+                        errs.push("SE01 segment count '${elems[0]}' is not an integer")
+                    }
+                }
+            }
+        }
+
+        segs.push(X12Segment { index: seg_idx, tag, elements: elems })
+    }
+
+    if !seen_se && !st_code.is_empty() { errs.push("Missing SE transaction set trailer") }
+    if !seen_ge && !gs_ctl.is_empty() { errs.push("Missing GE functional group trailer") }
+    if !seen_iea && !isa_ctl.is_empty() { errs.push("Missing IEA interchange trailer") }
+
+    X12Interchange {
+        elem_sep
+        sub_sep
+        seg_term
+        isa_control: isa_ctl
+        gs_control: gs_ctl
+        gs_version: gs_ver
+        st_code
+        st_control: st_ctl
+        st_impl
+        segments: segs
+        parse_errors: errs
+    }
+}
+
+fn seg_elem(seg: X12Segment, one_based: u64) -> str {
+    if one_based == 0 || one_based > seg.elements.len() { return "" }
+    seg.elements[one_based - 1].clone()
+}
+
+pub fn is_institutional_837(ic: X12Interchange) -> bool {
+    if ic.st_impl.contains("X223") || ic.gs_version.contains("X223") { return true }
+    for i in 0..ic.segments.len() {
+        if ic.segments[i].tag == "SV2" || ic.segments[i].tag == "CL1" { return true }
+    }
+    false
+}
+
+/// Extract claims from both 837P (Professional SV1) and 837I (Institutional UB-04 SV2).
+pub fn extract_837_claims(ic: X12Interchange) -> Vec<Claim837> {
+    let sub_s = byte_to_str(ic.sub_sep)
+    let inst = is_institutional_837(ic)
+    let claims: Vec<Claim837> = []
+    let cur_billing_npi = ""
+
+    for i in 0..ic.segments.len() {
+        let seg = ic.segments[i]
+        if seg.tag == "NM1" {
+            let entity = seg_elem(seg, 1)
+            let id_qual = seg_elem(seg, 8)
+            let id_val = seg_elem(seg, 9)
+            if entity == "85" && id_qual == "XX" {
+                cur_billing_npi = id_val
+            } else if (entity == "82" || entity == "71") && id_qual == "XX" && claims.len() > 0 {
+                let idx = claims.len() - 1
+                claims[idx].rendering_npi = id_val
+            }
+        } else if seg.tag == "CLM" {
+            let cid = seg_elem(seg, 1)
+            let amt = parse_cents(seg_elem(seg, 2)) ?? 0i64
+            let tob = seg_elem(seg, 5)
+            claims.push(Claim837 {
+                seg_index: seg.index
+                claim_id: cid
+                is_institutional: inst
+                facility_tob: tob
+                total_charge_cents: amt
+                billing_npi: cur_billing_npi.clone()
+                rendering_npi: ""
+                diagnoses: []
+                lines: []
+            })
+        } else if seg.tag == "HI" && claims.len() > 0 {
+            let idx = claims.len() - 1
+            for e_i in 0..seg.elements.len() {
+                let comp = seg.elements[e_i].split(sub_s)
+                if comp.len() >= 2 {
+                    let qual = comp[0].trim()
+                    let code = comp[1].trim()
+                    // Diagnosis qualifiers on 837P/837I: ABK, ABF, ABJ, APR, BK, BF
+                    let is_dx = qual == "ABK" || qual == "ABF" || qual == "ABJ" || qual == "APR" || qual == "BK" || qual == "BF"
+                    if is_dx && !code.is_empty() {
+                        claims[idx].diagnoses.push(code)
+                    }
+                }
+            }
+        } else if seg.tag == "SV1" && claims.len() > 0 {
+            let idx = claims.len() - 1
+            let proc_comp = seg_elem(seg, 1).split(sub_s)
+            let cpt = if proc_comp.len() >= 2 { proc_comp[1].trim() } else { seg_elem(seg, 1) }
+            let mods: Vec<str> = []
+            if proc_comp.len() > 2 {
+                for m_i in 2..proc_comp.len() {
+                    let m = proc_comp[m_i].trim()
+                    if !m.is_empty() { mods.push(m) }
+                }
+            }
+            let line_cents = parse_cents(seg_elem(seg, 2)) ?? 0i64
+            let units_opt: Option<u64> = try std.num.parse_u64(seg_elem(seg, 4))
+            let units = units_opt ?? 0u64
+            let ptrs = seg_elem(seg, 7)
+            claims[idx].lines.push(ServiceLine837 {
+                seg_index: seg.index
+                revenue_code: ""
+                cpt
+                modifiers: mods
+                charge_cents: line_cents
+                units
+                diag_ptrs: ptrs
+            })
+        } else if seg.tag == "SV2" && claims.len() > 0 {
+            // Institutional 837I service line: SV2*<RevCode>*HC:<CPT>[:Mod...]*<Charge>*UN*<Units>
+            let idx = claims.len() - 1
+            claims[idx].is_institutional = true
+            let rev = seg_elem(seg, 1)
+            let proc_raw = seg_elem(seg, 2)
+            let cpt = ""
+            let mods: Vec<str> = []
+            if !proc_raw.is_empty() {
+                let proc_comp = proc_raw.split(sub_s)
+                cpt = if proc_comp.len() >= 2 { proc_comp[1].trim() } else { proc_raw }
+                if proc_comp.len() > 2 {
+                    for m_i in 2..proc_comp.len() {
+                        let m = proc_comp[m_i].trim()
+                        if !m.is_empty() { mods.push(m) }
+                    }
+                }
+            }
+            let line_cents = parse_cents(seg_elem(seg, 3)) ?? 0i64
+            let units_opt: Option<u64> = try std.num.parse_u64(seg_elem(seg, 5))
+            let units = units_opt ?? 0u64
+            claims[idx].lines.push(ServiceLine837 {
+                seg_index: seg.index
+                revenue_code: rev
+                cpt
+                modifiers: mods
+                charge_cents: line_cents
+                units
+                diag_ptrs: ""
+            })
+        }
+    }
+    claims
+}
+
+pub fn extract_835_remit(ic: X12Interchange) -> Remit835 {
+    let bpr_total: i64 = 0
+    let trace = ""
+    let claims: Vec<Claim835> = []
+
+    for i in 0..ic.segments.len() {
+        let seg = ic.segments[i]
+        if seg.tag == "BPR" {
+            bpr_total = parse_cents(seg_elem(seg, 2)) ?? 0i64
+        } else if seg.tag == "TRN" {
+            trace = seg_elem(seg, 2)
+        } else if seg.tag == "CLP" {
+            claims.push(Claim835 {
+                seg_index: seg.index
+                claim_id: seg_elem(seg, 1)
+                status_code: seg_elem(seg, 2)
+                billed_cents: parse_cents(seg_elem(seg, 3)) ?? 0i64
+                paid_cents: parse_cents(seg_elem(seg, 4)) ?? 0i64
+                patient_resp_cents: parse_cents(seg_elem(seg, 5)) ?? 0i64
+                adjustments: []
+                remarks: []
+            })
+        } else if seg.tag == "CAS" && claims.len() > 0 {
+            let idx = claims.len() - 1
+            let grp = seg_elem(seg, 1)
+            let pos: u64 = 2
+            while pos + 1 <= seg.elements.len() {
+                let rsn = seg_elem(seg, pos)
+                let amt = parse_cents(seg_elem(seg, pos + 1)) ?? 0i64
+                if !rsn.is_empty() {
+                    claims[idx].adjustments.push(CasAdj {
+                        group: grp.clone()
+                        reason: rsn
+                        amount_cents: amt
+                    })
+                }
+                pos += 3
+            }
+        } else if seg.tag == "LQ" && claims.len() > 0 {
+            // LQ*HE*<RARC> carries Remittance Advice Remark Codes
+            if seg_elem(seg, 1) == "HE" {
+                let rarc = seg_elem(seg, 2)
+                if !rarc.is_empty() {
+                    claims[claims.len() - 1].remarks.push(rarc)
+                }
+            }
+        } else if seg.tag == "MOA" && claims.len() > 0 {
+            // Medicare Outpatient Adjudication remark codes at elements 3..7
+            for k in 3..=7u64 {
+                let rc = seg_elem(seg, k)
+                if !rc.is_empty() { claims[claims.len() - 1].remarks.push(rc) }
+            }
+        }
+    }
+    Remit835 { bpr_total_cents: bpr_total, trace_number: trace, claims }
+}
+
+/// Extract 270 Eligibility Inquiry or 271 Eligibility Benefit Response into human-readable structs.
+pub fn extract_27x_eligibility(ic: X12Interchange) -> Eligibility27x {
+    let payer = ""
+    let prov_npi = ""
+    let sub_name = ""
+    let sub_id = ""
+    let trace = ""
+    let svc_date = ""
+    let req_stcs: Vec<str> = []
+    let benefits: Vec<EligibilityBenefit> = []
+
+    for i in 0..ic.segments.len() {
+        let seg = ic.segments[i]
+        if seg.tag == "NM1" {
+            let ent = seg_elem(seg, 1)
+            if ent == "PR" {
+                payer = seg_elem(seg, 3)
+            } else if ent == "1P" {
+                if seg_elem(seg, 8) == "XX" { prov_npi = seg_elem(seg, 9) }
+            } else if ent == "IL" {
+                let last = seg_elem(seg, 3)
+                let first = seg_elem(seg, 4)
+                sub_name = if first.is_empty() { last } else { "${first} ${last}" }
+                sub_id = seg_elem(seg, 9)
+            }
+        } else if seg.tag == "TRN" {
+            trace = seg_elem(seg, 2)
+        } else if seg.tag == "DTP" {
+            let q = seg_elem(seg, 1)
+            if q == "291" || q == "307" || q == "472" {
+                svc_date = seg_elem(seg, 3)
+            }
+        } else if seg.tag == "EQ" {
+            let stc = seg_elem(seg, 1)
+            if !stc.is_empty() {
+                req_stcs.push("${stc} (${translate_service_type(stc)})")
+            }
+        } else if seg.tag == "EB" {
+            let eb_code = seg_elem(seg, 1)
+            let cov = seg_elem(seg, 2)
+            let stc = seg_elem(seg, 3)
+            let plan = seg_elem(seg, 5)
+            let tp = seg_elem(seg, 6)
+            let amt_raw = seg_elem(seg, 7)
+            let pct_raw = seg_elem(seg, 8)
+            let in_net = seg_elem(seg, 12)
+            let amt_str = if amt_raw.is_empty() { "" } else {
+                match parse_cents(amt_raw) {
+                    .Some(c) => format_usd(c)
+                    .None => amt_raw
+                }
+            }
+            let pct_str = if pct_raw.is_empty() { "" } else {
+                let f_opt: Option<f64> = try std.num.parse_f64(pct_raw)
+                match f_opt {
+                    .Some(v) => {
+                        let p = (v * 100.0 + 0.5).to_i64()
+                        "${p}%"
+                    }
+                    .None => pct_raw
+                }
+            }
+            let net_label = if in_net == "Y" { "In-Network" }
+                else if in_net == "N" { "Out-of-Network" }
+                else if in_net == "W" { "Both / Not Applicable" }
+                else { "" }
+            benefits.push(EligibilityBenefit {
+                code: eb_code.clone()
+                category: translate_eb_code(eb_code)
+                coverage_level: if cov == "IND" { "Individual" } else if cov == "FAM" { "Family" } else { cov }
+                service_type: translate_service_type(stc)
+                plan_description: plan
+                period: translate_time_period(tp)
+                amount: amt_str
+                percent: pct_str
+                in_network: net_label
+            })
+        }
+    }
+
+    Eligibility27x {
+        kind: ic.st_code.clone()
+        payer_name: payer
+        provider_npi: prov_npi
+        subscriber_name: sub_name
+        subscriber_id: sub_id
+        trace_number: trace
+        service_date: svc_date
+        requested_service_types: req_stcs
+        benefits
+    }
+}

@@ -1,0 +1,408 @@
+namespace docket
+
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        """
+Docket - Local-First Verified E-Discovery & Legal Evidence Vault (Blood)
+Compile-time air-gapped: caps: [.Fs, .Stdio, .Env, .Clock] (no network, no subprocesses).
+
+Usage:
+  docket census <folder>
+      Run a private census without reading any document text.
+  docket search <folder> <query> [--regex]
+      Extract (.txt/.md/.pdf/.docx/.eml/.mbox) locally and run ranked or regex search.
+  docket fts <folder> <query>
+      Sync folder into bsqlite FTS5 (Porter stemmer) and run BM25 full-text search.
+  docket verify
+      Run Blood's exhaustive pkg/verify formal proof + mutation gate on the privilege firewall.
+  docket cases
+      List all persisted cases and rolling Bates counters from ~/.docket/cases.db (bsqlite).
+  docket export <folder> --out <dir> [--prefix DOCKET] [--redact]
+      Export verified .DAT/.OPT, privilege_log.csv, pii_audit.csv, and Bates-stamped HTML sheets.
+  docket audit <folder> [--redact-out <dir>]
+      Run pre-production PII (SSN/Luhn CC/ABA/EIN) and scanned-PDF OCR audit locally.
+  docket validate <file.dat> <file.opt>
+      Validate Relativity Concordance .DAT + Opticon .OPT load files for Bates & page-count bugs.
+  docket ui [folder]
+      Launch the native GPU desktop workstation (opens folder, last saved case, or macOS folder picker).
+  docket mcp
+      Start the air-gapped MCP stdio server (for Claude Code, Codex, Cursor).
+"""
+    )?
+}
+
+fn cmd_census(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let c = run_census(root)
+    std.sys.Stdio.write_out("=== PRIVATE CENSUS (zero document bytes read) ===\n")?
+    std.sys.Stdio.write_out("Root: ${c.root}\n")?
+    std.sys.Stdio.write_out("Entries scanned: ${c.total_entries}\n")?
+    std.sys.Stdio.write_out(
+        "Supported: ${c.supported_count} (PDF: ${c.pdf_count}, DOCX: ${c.docx_count}, TXT: ${c.txt_count}, MD: ${c.md_count}, EML: ${c.eml_count})\n"
+    )?
+    std.sys.Stdio.write_out("Unsupported: ${c.unsupported_count} | Symlinks refused: ${c.symlinks_refused} | Unreadable: ${c.unreadable_count}\n")?
+    if c.issues.len() > 0 {
+        std.sys.Stdio.write_out("\nAlerts:\n")?
+        for i in 0..c.issues.len() {
+            let iss = c.issues[i]
+            std.sys.Stdio.write_out("  [${issue_label(iss.kind)}] ${iss.name} - ${iss.detail}\n")?
+        }
+    }
+    0u8
+}
+
+fn cmd_search(root: str, query: str, use_regex: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let v = ingest_folder(root)
+    let hits = search_vault(v, query, use_regex, .None)
+    let mode = if use_regex { "regex" } else { "ranked-provision" }
+    std.sys.Stdio.write_out("=== DOCKET SEARCH (${mode}) ===\n")?
+    std.sys.Stdio.write_out("Indexed: ${v.docs.len()} docs (${v.total_pages} pages, ${v.duplicates_found} exact duplicates) | Alerts: ${v.issues.len()}\n")?
+    std.sys.Stdio.write_out("Query: \"${query}\" -> ${hits.len()} hit(s)\n\n")?
+    for i in 0..hits.len() {
+        let h = hits[i]
+        let doc = v.docs[h.doc_index]
+        let prov = if h.same_paragraph { " [1-PROVISION MATCH]" } else { "" }
+        std.sys.Stdio.write_out("${i + 1}. ${doc.name} [${format_label(doc.format)}, ${doc.pages}p, score=${h.score}]${prov}\n")?
+        std.sys.Stdio.write_out("   Source: ${doc.path}\n")?
+        std.sys.Stdio.write_out("   Snippet: ${h.snippet}\n\n")?
+    }
+    if v.issues.len() > 0 {
+        std.sys.Stdio.write_out("Safety / format alerts (${v.issues.len()}):\n")?
+        for i in 0..v.issues.len() {
+            let iss = v.issues[i]
+            std.sys.Stdio.write_out("  [${issue_label(iss.kind)}] ${iss.name}: ${iss.detail}\n")?
+        }
+    }
+    0u8
+}
+
+fn cmd_verify() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = prove_firewall()
+    std.sys.Stdio.write_out("=== DOCKET FORMAL VERIFICATION (pkg/verify) ===\n")?
+    std.sys.Stdio.write_out("${p.summary}\n")?
+    if p.proved && p.mutants_caught == 2 { 0u8 } else { 1u8 }
+}
+
+fn cmd_cases() -> u8 needs { std.sys.Stdio, sql.Db } fails { std.sys.IoError } {
+    let rows_res = try list_saved_cases()
+    match rows_res {
+        .Ok(rows) => {
+            std.sys.Stdio.write_out("=== SAVED CASES (bsqlite) ===\n")?
+            if rows.is_empty() {
+                std.sys.Stdio.write_out("(no saved cases yet - run `docket ui <folder>` or `docket export <folder>`)\n")?
+            } else {
+                for i in 0..rows.len() {
+                    let r = rows[i]
+                    let nb = if r.next_bates > 0 { r.next_bates.to_u64() } else { 1u64 }
+                    std.sys.Stdio.write_out("  ${i + 1}. ${r.root_path} | ${r.doc_count} docs | next Bates: ${pad_bates(r.bates_prefix, nb)}\n")?
+                }
+            }
+            0u8
+        }
+        .Err(_) => {
+            std.sys.Stdio.eprintln("failed to read saved cases from bsqlite")
+            1u8
+        }
+    }
+}
+
+fn cmd_validate(dat_path: str, opt_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dat_raw = std.sys.Fs.read(dat_path)?
+    let opt_raw = std.sys.Fs.read(opt_path)?
+    let val = validate_loadfiles(decode_text_lossy(dat_raw.view_of()), decode_text_lossy(opt_raw.view_of()))
+    std.sys.Stdio.write_out("=== LOAD-FILE VALIDATION ===\n")?
+    std.sys.Stdio.write_out("DAT docs: ${val.dat_docs} | OPT pages: ${val.opt_pages} | OPT doc breaks: ${val.opt_doc_breaks}\n")?
+    if val.ok {
+        std.sys.Stdio.write_out("PASS: Zero Bates gaps, zero duplicates, exact DAT/OPT bijection.\n")?
+        0u8
+    } else {
+        std.sys.Stdio.write_out("FAIL: ${val.errors.len()} error(s):\n")?
+        for i in 0..val.errors.len() {
+            std.sys.Stdio.write_out("  - ${val.errors[i]}\n")?
+        }
+        1u8
+    }
+}
+
+struct ExportArgs {
+    db_path: str
+    root: str
+    out_dir: str
+    prefix: str
+    redact: bool
+}
+
+fn cmd_audit(root: str, redact_out: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let v = ingest_folder(root)
+    let rep = audit_vault_pii(v)
+    std.sys.Stdio.write_out("=== DOCKET PRE-PRODUCTION PII & OCR AUDIT ===\n")?
+    std.sys.Stdio.write_out("Docs scanned: ${rep.docs_scanned} | Docs with PII: ${rep.docs_with_pii} | Total PII findings: ${rep.total_findings}\n")?
+    std.sys.Stdio.write_out("Breakdown: SSN=${rep.ssn_count}, CREDIT_CARD=${rep.cc_count}, ABA_ROUTING=${rep.aba_count}, EIN=${rep.ein_count}\n")?
+    std.sys.Stdio.write_out("Scanned PDFs needing OCR: ${rep.ocr_needed_docs.len()}\n")?
+    for i in 0..rep.ocr_needed_docs.len() {
+        std.sys.Stdio.write_out("  [OCR NEEDED] ${rep.ocr_needed_docs[i]}\n")?
+    }
+    if !rep.findings.is_empty() {
+        std.sys.Stdio.write_out("\nMasked PII findings:\n")?
+        for i in 0..rep.findings.len() {
+            let f = rep.findings[i]
+            std.sys.Stdio.write_out("  [${f.kind}] ${f.doc_name}:${f.line} -> ${f.masked} | ${f.snippet}\n")?
+        }
+    }
+    if !redact_out.is_empty() {
+        std.sys.Fs.make_dir_all(redact_out)?
+        std.sys.write_text(std.path.join(redact_out, "pii_audit.csv"), rep.csv_report)?
+        let written: u64 = 0
+        for i in 0..v.docs.len() {
+            let d = v.docs[i]
+            let (clean, n_red) = redact_text_pii(d.text)
+            if n_red > 0 {
+                let fname = "${d.name}.redacted.txt"
+                std.sys.write_text(std.path.join(redact_out, fname), clean)?
+                written += 1
+            }
+        }
+        std.sys.Stdio.write_out("Wrote pii_audit.csv + ${written} redacted text file(s) to ${redact_out}\n")?
+    }
+    0u8
+}
+
+fn cmd_export(root: str, out_dir: str, prefix: str, redact: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db } fails { std.sys.IoError, sql.Error } {
+    let v = ingest_folder(root)
+    let (_, start_bates) = sync_vault_with_db(mut v)?
+    // Auto-classify still-Unreviewed docs: isolate any doc mentioning privileged/attorney-client.
+    for i in 0..v.docs.len() {
+        if v.docs[i].tag == .Unreviewed {
+            if v.docs[i].text_lower.contains("privileged") || v.docs[i].text_lower.contains("attorney-client") {
+                v.docs[i].tag = .Privileged
+                v.docs[i].priv_reason = "Auto-flagged Privileged / Attorney-Client"
+            } else {
+                v.docs[i].tag = .Responsive
+            }
+            persist_doc_tag(v.root, v.docs[i].path, v.docs[i].tag, v.docs[i].priv_reason)?
+        }
+    }
+    let pii_rep = audit_vault_pii(v)
+    let b = export_production(v, prefix, start_bates, "VOL001")
+    let val = validate_loadfiles(b.dat_text, b.opt_text)
+    if val.ok && b.produced_docs > 0 {
+        record_production_in_db(v.root, prefix, b)?
+    }
+    std.sys.Fs.make_dir_all(out_dir)?
+    let sheets_dir = std.path.join(out_dir, "bates_sheets")
+    std.sys.Fs.make_dir_all(sheets_dir)?
+    let dat_path = std.path.join(out_dir, "production.dat")
+    let opt_path = std.path.join(out_dir, "production.opt")
+    let pl_path = std.path.join(out_dir, "privilege_log.csv")
+    let pii_path = std.path.join(out_dir, "pii_audit.csv")
+    std.sys.write_text(dat_path, b.dat_text)?
+    std.sys.write_text(opt_path, b.opt_text)?
+    std.sys.write_text(pl_path, b.priv_log_csv)?
+    std.sys.write_text(pii_path, pii_rep.csv_report)?
+
+    // Write Bates-stamped HTML production sheets for each produced document.
+    let cursor = start_bates
+    let sheets_written: u64 = 0
+    for i in 0..v.docs.len() {
+        let d = v.docs[i]
+        if is_producible(d.tag) {
+            let pages = if d.pages == 0 { 1u64 } else { d.pages }
+            let beg = pad_bates(prefix, cursor)
+            let end = pad_bates(prefix, cursor + pages - 1u64)
+            let body = if redact {
+                let (clean, _) = redact_text_pii(d.text)
+                clean
+            } else {
+                d.text.clone()
+            }
+            let html = render_bates_sheet_html(d.name, beg, end, pages, body, redact)
+            std.sys.write_text(std.path.join(sheets_dir, "${beg}.html"), html)?
+            cursor += pages
+            sheets_written += 1
+        }
+    }
+
+    std.sys.Stdio.write_out("=== VERIFIED PRODUCTION EXPORT ===\n")?
+    std.sys.Stdio.write_out("Produced: ${b.produced_docs} docs (${b.produced_pages} pages, ${b.first_bates}..${b.last_bates})\n")?
+    std.sys.Stdio.write_out("Isolated to Privilege Log: ${b.privileged_logged} docs | Next rolling Bates: ${pad_bates(prefix, b.next_bates)}\n")?
+    std.sys.Stdio.write_out("PII Audit: ${pii_rep.total_findings} finding(s) | OCR needed PDFs: ${pii_rep.ocr_needed_docs.len()} | Bates sheets: ${sheets_written}\n")?
+    std.sys.Stdio.write_out("Self-check validate_loadfiles: ${if val.ok { "PASS" } else { "FAIL" }}\n")?
+    std.sys.Stdio.write_out("Files: ${dat_path}, ${opt_path}, ${pl_path}, ${pii_path}, ${sheets_dir}/\n")?
+    if val.ok { 0u8 } else { 1u8 }
+}
+
+fn empty_vault() -> Vault {
+    Vault {
+        root: ""
+        census: CensusReport {
+            root: ""
+            total_entries: 0
+            supported_count: 0
+            txt_count: 0
+            md_count: 0
+            pdf_count: 0
+            docx_count: 0
+            eml_count: 0
+            unsupported_count: 0
+            symlinks_refused: 0
+            unreadable_count: 0
+            candidates: []
+            issues: []
+        }
+        docs: []
+        duplicates_found: 0
+        total_bytes: 0
+        total_pages: 0
+        issues: []
+    }
+}
+
+fn report_io_err() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("docket I/O error")
+    1u8
+}
+
+fn report_db_err(e: sql.Error) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("docket bsqlite error: ${e}")
+    1u8
+}
+
+fn open_and_list_cases(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        cmd_cases() catch { std.sys.IoError { .. } => report_io_err() }
+    }
+}
+
+fn open_and_export(cfg: ExportArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(cfg.db_path, .{}) } {
+        cmd_export(cfg.root, cfg.out_dir, cfg.prefix, cfg.redact) catch {
+            std.sys.IoError { .. } => report_io_err()
+            _ => ?
+        }
+    }
+}
+
+fn open_and_run_ui(db_path: str, arg_root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host } fails { sql.Error } {
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        let target_root = arg_root.clone()
+        if target_root.is_empty() {
+            let saved = try list_saved_cases()
+            if saved is .Ok(rows) && rows.len() > 0 {
+                target_root = rows[0].root_path.clone()
+            }
+        }
+        let v = if !target_root.is_empty() { ingest_folder(target_root) } else { empty_vault() }
+        run_ui(move v, db_path)
+    }
+}
+
+fn cmd_fts(root: str, query: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, sql.Db } fails { std.sys.IoError, sql.Error } {
+    let v = ingest_folder(root)
+    let (_, _) = sync_vault_with_db(mut v)?
+    let rows = search_fts_in_db(v.root, query)?
+    std.sys.Stdio.write_out("=== DOCKET BSQLITE FTS5 SEARCH (Porter BM25) ===\n")?
+    std.sys.Stdio.write_out("Indexed: ${v.docs.len()} docs | Query: \"${query}\" -> ${rows.len()} hit(s)\n\n")?
+    for i in 0..rows.len() {
+        let r = rows[i]
+        std.sys.Stdio.write_out("  ${i + 1}. ${r.name} (bm25=${r.score})\n     Source: ${r.doc_path}\n")?
+    }
+    0u8
+}
+
+fn open_and_fts(db_path: str, root: str, query: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        cmd_fts(root, query) catch {
+            std.sys.IoError { .. } => report_io_err()
+            _ => ?
+        }
+    }
+}
+
+fn open_and_run_mcp(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        run_mcp_stdio()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            print_usage() catch { std.sys.IoError { .. } => return report_io_err() }
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "verify" {
+            return cmd_verify() catch { std.sys.IoError { .. } => report_io_err() }
+        }
+        if cmd == "census" && args.len() >= 2 {
+            return cmd_census(args[1]) catch { std.sys.IoError { .. } => report_io_err() }
+        }
+        if cmd == "search" && args.len() >= 3 {
+            let use_re = args.len() >= 4 && args[3] == "--regex"
+            return cmd_search(args[1], args[2], use_re) catch { std.sys.IoError { .. } => report_io_err() }
+        }
+        if cmd == "validate" && args.len() >= 3 {
+            return cmd_validate(args[1], args[2]) catch { std.sys.IoError { .. } => report_io_err() }
+        }
+        if cmd == "audit" && args.len() >= 2 {
+            let redact_out = ""
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--redact-out" && i + 1 < args.len() {
+                    redact_out = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            return cmd_audit(args[1], redact_out) catch { std.sys.IoError { .. } => report_io_err() }
+        }
+        let db_path = default_db_path() catch { std.sys.IoError { .. } => "./docket-cases.db" }
+        if cmd == "cases" {
+            return provide { std.sys.Clock.Live } {
+                open_and_list_cases(db_path) catch { e => report_db_err(e) }
+            }
+        }
+        if cmd == "export" && args.len() >= 2 {
+            let out_dir = "./docket-production"
+            let prefix = "DOCKET"
+            let redact = false
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--out" && i + 1 < args.len() {
+                    out_dir = args[i + 1].clone()
+                    i += 2
+                } else if args[i] == "--prefix" && i + 1 < args.len() {
+                    prefix = args[i + 1].clone()
+                    i += 2
+                } else if args[i] == "--redact" {
+                    redact = true
+                    i += 1
+                } else {
+                    i += 1
+                }
+            }
+            return provide { std.sys.Clock.Live } {
+                open_and_export(ExportArgs { db_path, root: args[1].clone(), out_dir, prefix, redact }) catch { e => report_db_err(e) }
+            }
+        }
+        if cmd == "fts" && args.len() >= 3 {
+            return provide { std.sys.Clock.Live } {
+                open_and_fts(db_path, args[1].clone(), args[2].clone()) catch { e => report_db_err(e) }
+            }
+        }
+        if cmd == "mcp" {
+            return provide { std.sys.Clock.Live } {
+                open_and_run_mcp(db_path) catch { e => report_db_err(e) }
+            }
+        }
+        if cmd == "ui" {
+            let arg_root = if args.len() >= 2 && !args[1].starts_with("--") { args[1].clone() } else { "" }
+            return provide { std.sys.Clock.Live, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+                open_and_run_ui(db_path, arg_root) catch { e => report_db_err(e) }
+            }
+        }
+        print_usage() catch { std.sys.IoError { .. } => return report_io_err() }
+        0u8
+    }
+}

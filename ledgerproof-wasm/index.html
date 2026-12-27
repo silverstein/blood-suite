@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <title>LedgerProof WASM - Zero-MNPI SEC EDGAR iXBRL &amp; XBRL Verifier</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --border: #252f42;
+      --border-hi: #3b4b68;
+      --text: #eef2f8;
+      --muted: #8b98b0;
+      --accent: #10b981;
+      --accent-bg: rgba(16, 185, 129, 0.14);
+      --blue: #5b8cff;
+      --blue-bg: rgba(91, 140, 255, 0.14);
+      --ok: #22c55e;
+      --ok-bg: rgba(34, 197, 94, 0.13);
+      --bad: #ef4444;
+      --bad-bg: rgba(239, 68, 68, 0.13);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.13);
+      --radius: 14px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { -webkit-tap-highlight-color: transparent; background: var(--bg); overscroll-behavior-y: contain; }
+    body {
+      margin: 0; min-height: 100dvh;
+      background: radial-gradient(1100px 520px at 14% -10%, rgba(16, 185, 129, 0.10), transparent 60%), var(--bg);
+      color: var(--text); font: 14px/1.55 var(--sans);
+      padding: calc(18px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    .topbar {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+      padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
+    }
+    .brand { display: flex; flex-direction: column; gap: 5px; }
+    .brand-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    h1 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
+    .ver { font-size: 13px; color: var(--muted); font-weight: 600; }
+    .sub { color: var(--muted); font-size: 13px; max-width: 740px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 999px; font-size: 11px; font-weight: 600; user-select: none; white-space: nowrap;
+    }
+    .pill.ok { background: var(--ok-bg); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.3); }
+    .pill.info { background: var(--blue-bg); color: #a5c0ff; border: 1px solid rgba(91, 140, 255, 0.3); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+
+    .presets { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .presets-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+    button {
+      appearance: none; -webkit-appearance: none;
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 14px; font: 600 13px/1.2 var(--sans);
+      cursor: pointer; touch-action: manipulation; user-select: none;
+      transition: transform 0.08s ease, background 0.12s ease, border-color 0.12s ease;
+    }
+    button:active { transform: scale(0.975); background: var(--surface-2); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #052e16; font-weight: 700; }
+    button.chip { padding: 7px 12px; font-size: 12px; border-radius: 999px; }
+    button.chip.active { background: var(--accent-bg); border-color: rgba(16, 185, 129, 0.55); color: #6ee7b7; }
+    @media (hover: hover) and (pointer: fine) {
+      button:hover { border-color: var(--border-hi); background: var(--surface-2); }
+      button.primary:hover { filter: brightness(1.08); background: var(--accent); border-color: var(--accent); }
+    }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .card.dragover { border-color: var(--accent); background: rgba(16, 185, 129, 0.08); }
+    .drop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .drop-title { font-size: 12px; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); }
+    .file-btn {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: var(--muted);
+      border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; cursor: pointer;
+    }
+    .file-btn input { display: none; }
+    textarea {
+      width: 100%; height: 210px; background: #0c1018; color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px;
+      font: 12.5px/1.5 var(--mono); resize: vertical; outline: none;
+    }
+    textarea:focus { border-color: var(--accent); }
+    @media (pointer: coarse) { textarea { font-size: 16px; height: 165px; } }
+
+    .actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 14px 0; }
+    .actions-left, .actions-right { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+    .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 12px; }
+    @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 11px 13px; }
+    .kpi-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .kpi-val { font-size: 18px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; word-break: break-word; }
+    .kpi-val.ok { color: var(--ok); }
+    .kpi-val.bad { color: var(--bad); }
+
+    .stmt-strip {
+      display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 14px;
+    }
+    @media (max-width: 820px) { .stmt-strip { grid-template-columns: repeat(2, 1fr); } }
+    .stmt-cell {
+      background: #0f141e; border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px;
+    }
+    .stmt-k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
+    .stmt-v { font: 700 13.5px/1.3 var(--mono); color: var(--text); margin-top: 2px; }
+
+    .result-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+    .result-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 11px 14px; border-radius: 10px; font-weight: 600; margin-bottom: 12px;
+    }
+    .result-banner.ok { background: var(--ok-bg); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.3); }
+    .result-banner.bad { background: var(--bad-bg); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.3); }
+
+    .findings { display: flex; flex-direction: column; gap: 9px; }
+    .finding {
+      background: #0c1018; border: 1px solid rgba(239, 68, 68, 0.28); border-left: 3px solid var(--bad);
+      border-radius: 9px; padding: 11px 13px;
+    }
+    .finding.warn { border-color: rgba(245, 158, 11, 0.3); border-left-color: var(--warn); }
+    .f-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 5px; font: 700 12px var(--mono); }
+    .tag { padding: 2px 7px; border-radius: 6px; font-size: 11px; }
+    .tag.err { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .tag.warn { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+    .tag.cat { background: rgba(91, 140, 255, 0.16); color: #bfdbfe; }
+    .tag.delta { background: rgba(239, 68, 68, 0.16); color: #fecaca; }
+    .f-msg { font-size: 13.5px; color: var(--text); margin-bottom: 4px; }
+    .f-meta { font: 12px var(--mono); color: var(--muted); }
+
+    .footer {
+      margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      color: var(--muted); font-size: 12px;
+    }
+    .footer strong { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-row">
+          <h1>LedgerProof WASM <span class="ver">v0.1</span></h1>
+          <span class="pill info" id="wasmMeta">Blood wasm32 &bull; Loading...</span>
+        </div>
+        <div class="sub">Zero-MNPI SEC EDGAR Inline XBRL (iXBRL), XBRL XML, Filing JSON, and CSV Financial Statement Verifier. 26 SEC EFM &amp; FASB DQC arithmetic, sign-flip, EPS, and cross-statement rules in exact integer cents.</div>
+      </div>
+      <div>
+        <span class="pill ok"><span class="dot"></span>Zero MNPI Upload &bull; 100% Local</span>
+      </div>
+    </header>
+
+    <div class="presets">
+      <span class="presets-label">Try filing:</span>
+      <button class="chip active" id="sBrokenS1">Pre-IPO S-1 Draft (6 Defects)</button>
+      <button class="chip" id="sClean10K">Clean 10-K (Apex Semi iXBRL)</button>
+      <button class="chip" id="sDriftJson">$0.01 Balance Sheet Drift (JSON)</button>
+      <button class="chip" id="sCsv">Quick CFO Trial Balance (CSV)</button>
+    </div>
+
+    <section class="card" id="dropCard">
+      <div class="drop-head">
+        <span class="drop-title">SEC Filing Input (iXBRL HTML, XBRL XML, Filing JSON, or CSV)</span>
+        <label class="file-btn">Choose Filing<input type="file" id="fileInput" accept=".htm,.html,.xml,.xbrl,.json,.csv,.txt" /></label>
+      </div>
+      <textarea id="input" spellcheck="false" autocapitalize="none" autocorrect="off"></textarea>
+    </section>
+
+    <div class="actions">
+      <div class="actions-left">
+        <button class="primary" id="runBtn">Audit Financial Statements</button>
+        <button id="copyBtn">Copy Audit Report</button>
+        <button id="jsonBtn">Download JSON</button>
+      </div>
+      <div class="actions-right">
+        <span style="color:var(--muted);font-size:12px;" id="fileStatus">Drag &amp; drop any pre-release 10-K, 10-Q, or S-1 file; zero bytes leave your browser</span>
+      </div>
+    </div>
+
+    <section class="kpis">
+      <div class="kpi"><div class="kpi-label">Verdict</div><div class="kpi-val" id="kStatus">--</div></div>
+      <div class="kpi"><div class="kpi-label">Format</div><div class="kpi-val" id="kFmt">--</div></div>
+      <div class="kpi"><div class="kpi-label">Facts Parsed</div><div class="kpi-val" id="kFacts">0</div></div>
+      <div class="kpi"><div class="kpi-label">Rules Checked</div><div class="kpi-val" id="kRules">0</div></div>
+      <div class="kpi"><div class="kpi-label">WASM Time</div><div class="kpi-val" id="kTime">--</div></div>
+    </section>
+
+    <section class="stmt-strip" id="stmtStrip">
+      <div class="stmt-cell"><div class="stmt-k">Assets</div><div class="stmt-v" id="vAssets">--</div></div>
+      <div class="stmt-cell"><div class="stmt-k">Liabilities</div><div class="stmt-v" id="vLiab">--</div></div>
+      <div class="stmt-cell"><div class="stmt-k">Equity</div><div class="stmt-v" id="vEq">--</div></div>
+      <div class="stmt-cell"><div class="stmt-k">Revenues</div><div class="stmt-v" id="vRev">--</div></div>
+      <div class="stmt-cell"><div class="stmt-k">Net Income</div><div class="stmt-v" id="vNi">--</div></div>
+      <div class="stmt-cell"><div class="stmt-k">Ending Cash</div><div class="stmt-v" id="vCash">--</div></div>
+    </section>
+
+    <section class="result-box" id="out">Loading freestanding Blood WebAssembly module...</section>
+
+    <footer class="footer">
+      <div><strong>Engine:</strong> Pure Blood <code>wasm32-unknown-unknown</code> &bull; Zero host imports &bull; Exact 64-bit signed integer cents</div>
+      <div>26 SEC EFM &amp; FASB DQC checks + formally verified double-entry invariants (<code>pkg/verify</code>)</div>
+    </footer>
+  </div>
+
+  <script type="module">
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const inEl = document.getElementById('input');
+    const outEl = document.getElementById('out');
+    const metaEl = document.getElementById('wasmMeta');
+    const fileStatus = document.getElementById('fileStatus');
+
+    const resp = await fetch('./ledgerproof_auditor.wasm');
+    const wasmBytes = await resp.arrayBuffer();
+    const mod = await WebAssembly.compile(wasmBytes);
+    const imports = WebAssembly.Module.imports(mod);
+    const inst = await WebAssembly.instantiate(mod, {});
+    const ex = inst.exports;
+    metaEl.textContent = `Blood wasm32 • ${(wasmBytes.byteLength / 1024).toFixed(1)} KB raw • ${imports.length} imports`;
+
+    let lastRep = null, lastMs = '0.00';
+
+    function runAudit() {
+      const t0 = performance.now();
+      const bytes = enc.encode(inEl.value);
+      const pIn = ex.blood_alloc(Math.max(1, bytes.length), 16);
+      const cap = 131072;
+      const pOut = ex.blood_alloc(cap, 16);
+      new Uint8Array(ex.memory.buffer, pIn, bytes.length).set(bytes);
+      const n = ex.ledgerproof_wasm_audit(pIn, bytes.length, pOut, cap);
+      const rep = JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, pOut, n)));
+      ex.blood_free(pIn, Math.max(1, bytes.length));
+      ex.blood_free(pOut, cap);
+
+      lastRep = rep;
+      lastMs = (performance.now() - t0).toFixed(2);
+
+      const ks = document.getElementById('kStatus');
+      ks.textContent = rep.ok ? 'PASS' : 'REJECTED';
+      ks.className = 'kpi-val ' + (rep.ok ? 'ok' : 'bad');
+      document.getElementById('kFmt').textContent = rep.format;
+      document.getElementById('kFacts').textContent = rep.facts_parsed;
+      document.getElementById('kRules').textContent = rep.rules_evaluated;
+      document.getElementById('kTime').textContent = `${lastMs} ms`;
+
+      document.getElementById('vAssets').textContent = rep.summary.assets;
+      document.getElementById('vLiab').textContent = rep.summary.liabilities;
+      document.getElementById('vEq').textContent = rep.summary.equity;
+      document.getElementById('vRev').textContent = rep.summary.revenue;
+      document.getElementById('vNi').textContent = rep.summary.net_income;
+      document.getElementById('vCash').textContent = rep.summary.ending_cash;
+
+      const headerLine = `${esc(rep.entity)} (${esc(rep.form)} ${esc(rep.period)})`;
+      if (rep.ok && rep.findings.length === 0) {
+        outEl.innerHTML = `<div class="result-banner ok"><span>PASS: ${headerLine} satisfied all ${rep.rules_evaluated} exact-cent EFM &amp; FASB DQC checks.</span><span>${lastMs} ms</span></div>`;
+      } else {
+        const bannerCls = rep.ok ? 'ok' : 'bad';
+        const bannerTxt = rep.ok
+          ? `PASS WITH WARNINGS: ${headerLine} (${rep.warning_count} warning(s))`
+          : `REJECTED: ${headerLine} failed ${rep.error_count} SEC EFM / DQC rule(s) before EDGAR submission`;
+        const items = rep.findings.map(f => {
+          const isW = f.severity === 'WARN';
+          const deltaBadge = f.delta ? `<span class="tag delta">Delta: ${esc(f.delta)}</span>` : '';
+          return `<div class="finding ${isW ? 'warn' : ''}">
+            <div class="f-head">
+              <span class="tag ${isW ? 'warn' : 'err'}">${esc(f.severity)}</span>
+              <span>${esc(f.rule_id)}</span>
+              <span class="tag cat">${esc(f.category)}</span>
+              ${deltaBadge}
+            </div>
+            <div class="f-msg">${esc(f.message)}</div>
+            <div class="f-meta">Expected: ${esc(f.expected)} &nbsp;|&nbsp; Actual: ${esc(f.actual)}</div>
+          </div>`;
+        }).join('');
+        outEl.innerHTML = `<div class="result-banner ${bannerCls}"><span>${bannerTxt}</span><span>${lastMs} ms</span></div><div class="findings">${items}</div>`;
+      }
+    }
+
+    const chips = ['sBrokenS1', 'sClean10K', 'sDriftJson', 'sCsv'];
+    const setActive = (id) => chips.forEach(c => document.getElementById(c).classList.toggle('active', c === id));
+
+    document.getElementById('sBrokenS1').onclick = () => {
+      setActive('sBrokenS1');
+      inEl.value = `<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL">
+<body>
+  <ix:nonNumeric name="dei:EntityRegistrantName">MERIDIAN CLOUD HOLDINGS INC (PRE-IPO DRAFT)</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentType">S-1</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentPeriodEndDate">FY2025</ix:nonNumeric>
+  <ix:nonFraction name="us-gaap:CashAndCashEquivalentsAtCarryingValue" scale="6">84.20</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsCurrent" scale="6">140.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsNoncurrent" scale="6">210.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Assets" scale="6">351.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Liabilities" scale="6">150.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:StockholdersEquity" scale="6">200.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Revenues" scale="6">240.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CostOfRevenue" scale="6" sign="-">60.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:GrossProfit" scale="6">180.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetIncomeLoss" scale="6">25.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfSharesOutstandingBasic" scale="6">50.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding" scale="6">48.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareBasic">0.50</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareDiluted">0.52</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:BeginningCash" scale="6">50.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInOperatingActivities" scale="6">42.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInInvestingActivities" scale="6" sign="-">10.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInFinancingActivities" scale="6">0.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetChangeInCash" scale="6">32.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EndingCash" scale="6">82.00</ix:nonFraction>
+</body>
+</html>`;
+      runAudit();
+    };
+
+    document.getElementById('sClean10K').onclick = () => {
+      setActive('sClean10K');
+      inEl.value = `<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL">
+<body>
+  <ix:nonNumeric name="dei:EntityRegistrantName">APEX SEMICONDUCTOR CORP</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentType">10-K</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentPeriodEndDate">FY2025</ix:nonNumeric>
+  <ix:nonFraction name="us-gaap:CashAndCashEquivalentsAtCarryingValue" scale="6">420.50</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsCurrent" scale="6">950.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsNoncurrent" scale="6">1,550.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Assets" scale="6">2,500.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesCurrent" scale="6">380.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesNoncurrent" scale="6">620.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Liabilities" scale="6">1,000.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:StockholdersEquity" scale="6">1,500.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesAndStockholdersEquity" scale="6">2,500.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Revenues" scale="6">1,800.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CostOfRevenue" scale="6">720.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:GrossProfit" scale="6">1,080.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:OperatingExpenses" scale="6">630.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:OperatingIncomeLoss" scale="6">450.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:IncomeBeforeTaxes" scale="6">450.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:IncomeTaxExpenseBenefit" scale="6">90.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetIncomeLoss" scale="6" statement="income">360.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfSharesOutstandingBasic" scale="6">100.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding" scale="6">105.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareBasic">3.60</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareDiluted">3.43</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetIncomeLoss" scale="6" statement="cashflow">360.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:BeginningCash" scale="6">280.50</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInOperatingActivities" scale="6">410.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInInvestingActivities" scale="6" sign="-">195.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInFinancingActivities" scale="6" sign="-">75.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetChangeInCash" scale="6">140.00</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EndingCash" scale="6">420.50</ix:nonFraction>
+</body>
+</html>`;
+      runAudit();
+    };
+
+    document.getElementById('sDriftJson').onclick = () => {
+      setActive('sDriftJson');
+      inEl.value = JSON.stringify({
+        entity: 'DELTA BIO INC',
+        cik: '0001994120',
+        form: '10-Q',
+        period: 'Q3-2025',
+        facts: [
+          { tag: 'us-gaap:Assets', value: '1000000.01' },
+          { tag: 'us-gaap:AssetsCurrent', value: '1200000.00' },
+          { tag: 'us-gaap:Liabilities', value: '400000.00' },
+          { tag: 'us-gaap:StockholdersEquity', value: '600000.00' },
+          { tag: 'us-gaap:Revenues', value: '250000.00' },
+          { tag: 'us-gaap:NetIncomeLoss', value: '40000.00' },
+        ],
+      }, null, 2);
+      runAudit();
+    };
+
+    document.getElementById('sCsv').onclick = () => {
+      setActive('sCsv');
+      inEl.value = `tag,value,unit,period
+EntityRegistrantName,NORTHSTAR ROBOTICS INC,TEXT,FY2025
+Assets,14500000.00,USD,FY2025
+AssetsCurrent,6200000.00,USD,FY2025
+AssetsNoncurrent,8300000.00,USD,FY2025
+CashAndCashEquivalents,4100000.00,USD,FY2025
+Liabilities,5200000.00,USD,FY2025
+StockholdersEquity,9300000.00,USD,FY2025
+Revenues,11800000.00,USD,FY2025
+CostOfRevenue,4200000.00,USD,FY2025
+GrossProfit,7600000.00,USD,FY2025
+OperatingExpenses,5100000.00,USD,FY2025
+OperatingIncomeLoss,2500000.00,USD,FY2025
+NetIncomeLoss,1950000.00,USD,FY2025
+BeginningCash,2400000.00,USD,FY2025
+OperatingCashFlow,2300000.00,USD,FY2025
+InvestingCashFlow,-600000.00,USD,FY2025
+FinancingCashFlow,0.00,USD,FY2025
+NetChangeInCash,1700000.00,USD,FY2025
+EndingCash,4100000.00,USD,FY2025`;
+      runAudit();
+    };
+
+    const dropCard = document.getElementById('dropCard');
+    const fileInput = document.getElementById('fileInput');
+    const loadFile = async (f) => {
+      if (!f) return;
+      inEl.value = await f.text();
+      fileStatus.textContent = `Loaded ${f.name} (${(f.size / 1024).toFixed(1)} KB, local only)`;
+      runAudit();
+    };
+    fileInput.onchange = () => loadFile(fileInput.files[0]);
+    dropCard.addEventListener('dragover', (e) => { e.preventDefault(); dropCard.classList.add('dragover'); });
+    dropCard.addEventListener('dragleave', () => dropCard.classList.remove('dragover'));
+    dropCard.addEventListener('drop', (e) => { e.preventDefault(); dropCard.classList.remove('dragover'); loadFile(e.dataTransfer.files[0]); });
+
+    document.getElementById('runBtn').onclick = runAudit;
+    document.getElementById('copyBtn').onclick = async () => {
+      if (!lastRep) return;
+      const summary = `LedgerProof (${lastRep.entity} ${lastRep.form}): ${lastRep.ok ? 'PASS' : 'REJECTED'} | ${lastRep.facts_parsed} facts | ${lastRep.error_count} errors | ${lastMs} ms`;
+      await navigator.clipboard.writeText(summary);
+      fileStatus.textContent = 'Copied audit summary to clipboard';
+    };
+    document.getElementById('jsonBtn').onclick = () => {
+      if (!lastRep) return;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(lastRep, null, 2)], { type: 'application/json' }));
+      a.download = 'ledgerproof-audit.json';
+      a.click();
+    };
+
+    document.getElementById('sBrokenS1').click();
+  </script>
+</body>
+</html>

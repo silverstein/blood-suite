@@ -1,0 +1,353 @@
+namespace docket
+
+// Stdio MCP server for Docket (`pkg/mcp` + `mcp.stdio`), exposing air-gapped local
+// e-discovery tools directly to Claude Code, Codex, and Cursor.
+
+priv const MCP_SERVER_NAME: str = "docket"
+priv const MCP_SERVER_VERSION: str = "0.4.0"
+
+priv const SCHEMA_CENSUS: str = r#"{"type":"object","properties":{"folder":{"type":"string","description":"Absolute path to case folder for private census (reads zero document content)"}},"required":["folder"]}"#
+priv const SCHEMA_SEARCH: str = r#"{"type":"object","properties":{"folder":{"type":"string"},"query":{"type":"string"},"regex":{"type":"boolean"}},"required":["folder","query"]}"#
+priv const SCHEMA_VALIDATE: str = r#"{"type":"object","properties":{"dat_text":{"type":"string"},"opt_text":{"type":"string"}},"required":["dat_text","opt_text"]}"#
+priv const SCHEMA_AUDIT_PII: str = r#"{"type":"object","properties":{"folder":{"type":"string","description":"Absolute path to local case folder"},"text":{"type":"string","description":"Or raw document text to scan for unredacted SSN, Luhn Credit Card, ABA Routing, and EIN PII"}}}"#
+priv const SCHEMA_EMPTY: str = r#"{"type":"object","properties":{}}"#
+
+@derive(std.Json)
+pub struct McpCensusArgs {
+    pub folder: str
+}
+
+@derive(std.Json)
+pub struct McpCensusOut {
+    pub root: str
+    pub total_entries: u64
+    pub supported_count: u64
+    pub pdf_count: u64
+    pub docx_count: u64
+    pub txt_count: u64
+    pub md_count: u64
+    pub eml_count: u64
+    pub unsupported_count: u64
+    pub symlinks_refused: u64
+    pub unreadable_count: u64
+    pub alerts: Vec<str>
+}
+
+@derive(std.Json)
+pub struct McpSearchArgs {
+    pub folder: str
+    pub query: str
+    pub regex: bool = false
+}
+
+@derive(std.Json)
+pub struct McpHitOut {
+    pub name: str
+    pub path: str
+    pub format: str
+    pub pages: u64
+    pub score: u64
+    pub one_provision_match: bool
+    pub snippet: str
+}
+
+@derive(std.Json)
+pub struct McpSearchOut {
+    pub indexed_docs: u64
+    pub duplicates_found: u64
+    pub alerts_count: u64
+    pub hits: Vec<McpHitOut>
+}
+
+@derive(std.Json)
+pub struct McpValidateArgs {
+    pub dat_text: str
+    pub opt_text: str
+}
+
+@derive(std.Json)
+pub struct McpValidateOut {
+    pub ok: bool
+    pub dat_docs: u64
+    pub opt_pages: u64
+    pub opt_doc_breaks: u64
+    pub errors: Vec<str>
+}
+
+@derive(std.Json)
+pub struct McpVerifyOut {
+    pub proved: bool
+    pub states: u64
+    pub edges: u64
+    pub depth: u64
+    pub mutants_caught: u64
+    pub summary: str
+}
+
+@derive(std.Json)
+pub struct McpCaseItem {
+    pub root_path: str
+    pub bates_prefix: str
+    pub next_bates: str
+    pub doc_count: i64
+}
+
+@derive(std.Json)
+pub struct McpCasesOut {
+    pub cases: Vec<McpCaseItem>
+}
+
+@derive(std.Json)
+pub struct McpAuditPiiArgs {
+    pub folder: str = ""
+    pub text: str = ""
+}
+
+@derive(std.Json)
+pub struct McpAuditPiiOut {
+    pub docs_scanned: u64
+    pub docs_with_pii: u64
+    pub total_findings: u64
+    pub ssn_count: u64
+    pub cc_count: u64
+    pub aba_count: u64
+    pub ein_count: u64
+    pub ocr_needed_docs: Vec<str>
+    pub findings: Vec<PiiFinding>
+}
+
+pub fn build_docket_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let s_census = mcp.Schema.parse(SCHEMA_CENSUS)?
+    let s_search = mcp.Schema.parse(SCHEMA_SEARCH)?
+    let s_validate = mcp.Schema.parse(SCHEMA_VALIDATE)?
+    let s_audit = mcp.Schema.parse(SCHEMA_AUDIT_PII)?
+    let s_verify = mcp.Schema.parse(SCHEMA_EMPTY)?
+    let s_cases = mcp.Schema.parse(SCHEMA_EMPTY)?
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new(
+            "docket_census",
+            "Run an air-gapped private census on a local folder without reading document content; flags unsupported formats and refuses symlinks.",
+            move s_census,
+        ),
+        mcp.Tool.new(
+            "docket_search",
+            "Extract TXT/MD/PDF(CMap)/DOCX/EML/MBOX locally and run ranked 1-provision or regex search with exact source paths and snippets.",
+            move s_search,
+        ),
+        mcp.Tool.new(
+            "docket_validate_loadfiles",
+            "Validate Relativity Concordance .DAT and Opticon .OPT load files for Bates gaps, duplicates, malformed quotes, and DAT/OPT desynchronization.",
+            move s_validate,
+        ),
+        mcp.Tool.new(
+            "docket_audit_pii",
+            "Pre-production PII & scanned-PDF audit: detects SSNs, Luhn-verified credit cards, ABA routing numbers, EINs (always masked), and image-only PDFs needing OCR.",
+            move s_audit,
+        ),
+        mcp.Tool.new(
+            "docket_verify_firewall",
+            "Run Blood pkg/verify exhaustive BFS model checking + mutation gate proving zero privilege leaks and Bates monotonicity.",
+            move s_verify,
+        ),
+        mcp.Tool.new(
+            "docket_cases",
+            "List saved local e-discovery cases and rolling Bates counters from Docket's pure-Blood bsqlite database.",
+            move s_cases,
+        ),
+    ])?
+}
+
+pub fn build_docket_session() -> mcp.Session fails { mcp.Error } {
+    let catalog = build_docket_catalog()?
+    let cfg = mcp.Session.Config.new(MCP_SERVER_NAME.clone(), MCP_SERVER_VERSION.clone())
+    cfg.instructions = .Some("Docket is a compile-time air-gapped (no network capability) local e-discovery and legal evidence server in Blood.")
+    mcp.Session.new(move cfg, move catalog)?
+}
+
+pub fn dispatch_docket_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, sql.Db } {
+    if call.name == "docket_census" {
+        match try call.decode<McpCensusArgs>() {
+            .Ok(a) => {
+                let c = run_census(a.folder)
+                let alerts: Vec<str> = []
+                for i in 0..c.issues.len() {
+                    let iss = c.issues[i]
+                    alerts.push("[${issue_label(iss.kind)}] ${iss.name}: ${iss.detail}")
+                }
+                let out = McpCensusOut {
+                    root: c.root
+                    total_entries: c.total_entries
+                    supported_count: c.supported_count
+                    pdf_count: c.pdf_count
+                    docx_count: c.docx_count
+                    txt_count: c.txt_count
+                    md_count: c.md_count
+                    eml_count: c.eml_count
+                    unsupported_count: c.unsupported_count
+                    symlinks_refused: c.symlinks_refused
+                    unreadable_count: c.unreadable_count
+                    alerts
+                }
+                mcp.Tool.Result.structured<McpCensusOut>(out) catch {
+                    mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error("invalid docket_census args: ${bad.format()}")
+        }
+    } else if call.name == "docket_search" {
+        match try call.decode<McpSearchArgs>() {
+            .Ok(a) => {
+                let v = ingest_folder(a.folder)
+                let hits = search_vault(v, a.query, a.regex, .None)
+                let out_hits: Vec<McpHitOut> = []
+                for i in 0..hits.len() {
+                    let h = hits[i]
+                    let doc = v.docs[h.doc_index]
+                    out_hits.push(McpHitOut {
+                        name: doc.name.clone()
+                        path: doc.path.clone()
+                        format: format_label(doc.format)
+                        pages: doc.pages
+                        score: h.score
+                        one_provision_match: h.same_paragraph
+                        snippet: h.snippet.clone()
+                    })
+                }
+                let out = McpSearchOut {
+                    indexed_docs: v.docs.len()
+                    duplicates_found: v.duplicates_found
+                    alerts_count: v.issues.len()
+                    hits: out_hits
+                }
+                mcp.Tool.Result.structured<McpSearchOut>(out) catch {
+                    mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error("invalid docket_search args: ${bad.format()}")
+        }
+    } else if call.name == "docket_validate_loadfiles" {
+        match try call.decode<McpValidateArgs>() {
+            .Ok(a) => {
+                let val = validate_loadfiles(a.dat_text, a.opt_text)
+                let out = McpValidateOut {
+                    ok: val.ok
+                    dat_docs: val.dat_docs
+                    opt_pages: val.opt_pages
+                    opt_doc_breaks: val.opt_doc_breaks
+                    errors: val.errors
+                }
+                mcp.Tool.Result.structured<McpValidateOut>(out) catch {
+                    mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error("invalid docket_validate_loadfiles args: ${bad.format()}")
+        }
+    } else if call.name == "docket_audit_pii" {
+        match try call.decode<McpAuditPiiArgs>() {
+            .Ok(a) => {
+                if !a.folder.is_empty() {
+                    let v = ingest_folder(a.folder)
+                    let rep = audit_vault_pii(v)
+                    let out = McpAuditPiiOut {
+                        docs_scanned: rep.docs_scanned
+                        docs_with_pii: rep.docs_with_pii
+                        total_findings: rep.total_findings
+                        ssn_count: rep.ssn_count
+                        cc_count: rep.cc_count
+                        aba_count: rep.aba_count
+                        ein_count: rep.ein_count
+                        ocr_needed_docs: rep.ocr_needed_docs
+                        findings: rep.findings
+                    }
+                    mcp.Tool.Result.structured<McpAuditPiiOut>(out) catch {
+                        mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                    }
+                } else {
+                    let hits = audit_text_pii("inline", "inline", a.text)
+                    let ssn: u64 = 0
+                    let cc: u64 = 0
+                    let aba: u64 = 0
+                    let ein: u64 = 0
+                    for i in 0..hits.len() {
+                        if hits[i].kind == "SSN" { ssn += 1 }
+                        else if hits[i].kind == "CREDIT_CARD" { cc += 1 }
+                        else if hits[i].kind == "ABA_ROUTING" { aba += 1 }
+                        else if hits[i].kind == "EIN" { ein += 1 }
+                    }
+                    let out = McpAuditPiiOut {
+                        docs_scanned: 1
+                        docs_with_pii: if hits.is_empty() { 0 } else { 1 }
+                        total_findings: hits.len()
+                        ssn_count: ssn
+                        cc_count: cc
+                        aba_count: aba
+                        ein_count: ein
+                        ocr_needed_docs: []
+                        findings: hits
+                    }
+                    mcp.Tool.Result.structured<McpAuditPiiOut>(out) catch {
+                        mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                    }
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error("invalid docket_audit_pii args: ${bad.format()}")
+        }
+    } else if call.name == "docket_verify_firewall" {
+        let p = prove_firewall()
+        let out = McpVerifyOut {
+            proved: p.proved
+            states: p.states
+            edges: p.edges
+            depth: p.depth
+            mutants_caught: p.mutants_caught
+            summary: p.summary
+        }
+        mcp.Tool.Result.structured<McpVerifyOut>(out) catch {
+            mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+        }
+    } else if call.name == "docket_cases" {
+        let rows_res = try list_saved_cases()
+        match rows_res {
+            .Ok(rows) => {
+                let items: Vec<McpCaseItem> = []
+                for i in 0..rows.len() {
+                    let r = rows[i]
+                    let nb = if r.next_bates > 0 { r.next_bates.to_u64() } else { 1u64 }
+                    items.push(McpCaseItem {
+                        root_path: r.root_path.clone()
+                        bates_prefix: r.bates_prefix.clone()
+                        next_bates: pad_bates(r.bates_prefix, nb)
+                        doc_count: r.doc_count
+                    })
+                }
+                mcp.Tool.Result.structured<McpCasesOut>(McpCasesOut { cases: items }) catch {
+                    mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                }
+            }
+            .Err(_) => mcp.Tool.Result.error("failed to query saved cases from bsqlite")
+        }
+    } else {
+        mcp.Tool.Result.error("unknown tool: ${call.name}")
+    }
+}
+
+pub fn run_mcp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Fs, sql.Db } {
+    try {
+        let session = build_docket_session()?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool { call } => {
+                    let id = call.id
+                    let res = dispatch_docket_tool(call)
+                    let _ = session.reply_tool(id, move res)
+                }
+                _ => ()
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("docket mcp error: ${message}"); 1u8 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("docket mcp stdio error: ${message}"); 1u8 }
+    }
+}

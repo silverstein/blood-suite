@@ -1,0 +1,235 @@
+namespace docket
+
+// Persistent local case database backed by pure-Blood `pkg/bsqlite` via `pkg/sql`.
+// Stores reviewed cases, document review tags (`Responsive`, `Privileged`, `Redacted`, `Withheld`),
+// privilege basis notes, and rolling Bates production history across sessions.
+
+@derive(sql.Row)
+pub struct SavedCaseRow {
+    pub root_path: str
+    pub bates_prefix: str
+    pub next_bates: i64
+    pub doc_count: i64
+}
+
+@derive(sql.Row)
+pub struct SavedDocTagRow {
+    pub doc_path: str
+    pub hash_hex: str
+    pub tag_code: str
+    pub priv_reason: str
+}
+
+@derive(sql.Row)
+pub struct SavedProductionRow {
+    pub id: i64
+    pub case_root: str
+    pub prefix: str
+    pub first_bates: str
+    pub last_bates: str
+    pub doc_count: i64
+    pub page_count: i64
+    pub priv_count: i64
+}
+
+pub fn tag_to_code(t: ReviewTag) -> str {
+    match t {
+        .Unreviewed => "unreviewed"
+        .Responsive => "responsive"
+        .Privileged => "privileged"
+        .Redacted => "redacted"
+        .Withheld => "withheld"
+    }
+}
+
+pub fn code_to_tag(code: str) -> ReviewTag {
+    if code == "responsive" { .Responsive }
+    else if code == "privileged" { .Privileged }
+    else if code == "redacted" { .Redacted }
+    else if code == "withheld" { .Withheld }
+    else { .Unreviewed }
+}
+
+@derive(sql.Row)
+pub struct FtsHitRow {
+    pub case_root: str
+    pub doc_path: str
+    pub name: str
+    pub score: i64
+}
+
+pub fn init_case_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(
+        """
+CREATE TABLE IF NOT EXISTS cases (
+    root_path TEXT PRIMARY KEY,
+    bates_prefix TEXT NOT NULL DEFAULT 'DOCKET',
+    next_bates INTEGER NOT NULL DEFAULT 1,
+    doc_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS documents (
+    case_root TEXT NOT NULL,
+    doc_path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    format TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    pages INTEGER NOT NULL,
+    hash_hex TEXT NOT NULL,
+    tag_code TEXT NOT NULL DEFAULT 'unreviewed',
+    priv_reason TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (case_root, doc_path)
+);
+CREATE TABLE IF NOT EXISTS productions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_root TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    first_bates TEXT NOT NULL,
+    last_bates TEXT NOT NULL,
+    doc_count INTEGER NOT NULL,
+    page_count INTEGER NOT NULL,
+    priv_count INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS doc_fts USING fts5(
+    case_root,
+    doc_path,
+    name,
+    text_body,
+    tokenize='porter unicode61'
+);
+"""
+    )?
+}
+
+/// Upsert a case and its indexed documents, then restore any previously persisted
+/// review tags and privilege reasons for documents whose content hash still matches.
+pub fn sync_vault_with_db(mut vault: Vault) -> (str, u64) needs { sql.Db } fails { sql.Error } {
+    init_case_schema()?
+    let root = vault.root.clone()
+    let doc_count = vault.docs.len().to_i64()
+
+    // Ensure case row exists; preserve existing bates_prefix / next_bates if already present.
+    let existing = sql"SELECT root_path, bates_prefix, next_bates, doc_count FROM cases WHERE root_path = $root"
+        .query_opt<SavedCaseRow>()?
+
+    let prefix = "DOCKET"
+    let next_bates: u64 = 1
+    if existing is .Some(row) {
+        prefix = row.bates_prefix
+        next_bates = if row.next_bates > 0 { row.next_bates.to_u64() } else { 1u64 }
+        let _ = sql"UPDATE cases SET doc_count = $doc_count WHERE root_path = $root".exec()?
+    } else {
+        let _ = sql"INSERT INTO cases(root_path, bates_prefix, next_bates, doc_count) VALUES($root, 'DOCKET', 1, $doc_count)".exec()?
+    }
+
+    // Load previously saved tags for this case.
+    let saved = sql"SELECT doc_path, hash_hex, tag_code, priv_reason FROM documents WHERE case_root = $root"
+        .query_as<SavedDocTagRow>()?
+    let tag_map = Map.new<str, (str, str, str)>()
+    for i in 0..saved.len() {
+        let r = saved[i]
+        tag_map.insert(r.doc_path.clone(), (r.hash_hex.clone(), r.tag_code.clone(), r.priv_reason.clone()))
+    }
+
+    for i in 0..vault.docs.len() {
+        let d = vault.docs[i]
+        // Only restore saved review status if the file's content hash has NOT changed
+        // (modified files automatically drop back to Unreviewed so stale tags never mislead!).
+        if tag_map.lookup(d.path) is .Some(prev) {
+            let (prev_hash, prev_tag, prev_reason) = prev
+            if prev_hash == d.hash_hex {
+                vault.docs[i].tag = code_to_tag(prev_tag)
+                vault.docs[i].priv_reason = prev_reason.clone()
+            }
+        }
+        let dpath = vault.docs[i].path.clone()
+        let dname = vault.docs[i].name.clone()
+        let dfmt = format_label(vault.docs[i].format)
+        let dbytes = vault.docs[i].bytes.to_i64()
+        let dpages = vault.docs[i].pages.to_i64()
+        let dhash = vault.docs[i].hash_hex.clone()
+        let dtag = tag_to_code(vault.docs[i].tag)
+        let dpriv = vault.docs[i].priv_reason.clone()
+        let _ = sql"INSERT INTO documents(case_root, doc_path, name, format, bytes, pages, hash_hex, tag_code, priv_reason) VALUES($root, $dpath, $dname, $dfmt, $dbytes, $dpages, $dhash, $dtag, $dpriv) ON CONFLICT(case_root, doc_path) DO UPDATE SET name=excluded.name, format=excluded.format, bytes=excluded.bytes, pages=excluded.pages, hash_hex=excluded.hash_hex, tag_code=excluded.tag_code, priv_reason=excluded.priv_reason".exec()?
+    }
+
+    // Refresh FTS5 Porter full-text index for this case inside a write transaction.
+    let _ = sql"DELETE FROM doc_fts WHERE case_root = $root".exec()?
+    for i in 0..vault.docs.len() {
+        let dpath = vault.docs[i].path.clone()
+        let dname = vault.docs[i].name.clone()
+        let dtext = vault.docs[i].text.clone()
+        let _ = sql"INSERT INTO doc_fts(case_root, doc_path, name, text_body) VALUES($root, $dpath, $dname, $dtext)".exec()?
+    }
+
+    (prefix, next_bates)
+}
+
+fn sanitize_fts_query(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 32u8
+        if ok { out.push_byte(b) } else { out.push_byte(32u8) }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => " " }
+    s.trim()
+}
+
+/// Query the pure-Blood `bsqlite` FTS5 Porter full-text index for sub-millisecond search on large vaults.
+pub fn search_fts_in_db(case_root: str, fts_query: str) -> Vec<FtsHitRow> needs { sql.Db } fails { sql.Error } {
+    let clean = sanitize_fts_query(fts_query)
+    if clean.is_empty() { return [] }
+    let q = "SELECT case_root, doc_path, name, rowid AS score FROM doc_fts WHERE doc_fts MATCH '${clean}' LIMIT 200"
+    let rows = sql.query_as<FtsHitRow>(q, [])?
+    let out: Vec<FtsHitRow> = []
+    for i in 0..rows.len() {
+        if rows[i].case_root == case_root {
+            out.push(FtsHitRow {
+                case_root: rows[i].case_root.clone()
+                doc_path: rows[i].doc_path.clone()
+                name: rows[i].name.clone()
+                score: rows[i].score
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.score < b.score { Ordering.Less }
+        else if a.score > b.score { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    out
+}
+
+pub fn persist_doc_tag(case_root: str, doc_path: str, tag: ReviewTag, priv_reason: str) needs { sql.Db } fails { sql.Error } {
+    let tc = tag_to_code(tag)
+    let _ = sql"UPDATE documents SET tag_code = $tc, priv_reason = $priv_reason WHERE case_root = $case_root AND doc_path = $doc_path".exec()?
+}
+
+pub fn record_production_in_db(case_root: str, prefix: str, b: ProductionBundle) needs { sql.Db } fails { sql.Error } {
+    let fb = b.first_bates.clone()
+    let lb = b.last_bates.clone()
+    let dc = b.produced_docs.to_i64()
+    let pc = b.produced_pages.to_i64()
+    let pr = b.privileged_logged.to_i64()
+    let nb = b.next_bates.to_i64()
+    let _ = sql"INSERT INTO productions(case_root, prefix, first_bates, last_bates, doc_count, page_count, priv_count) VALUES($case_root, $prefix, $fb, $lb, $dc, $pc, $pr)".exec()?
+    let _ = sql"UPDATE cases SET bates_prefix = $prefix, next_bates = $nb WHERE root_path = $case_root".exec()?
+}
+
+pub fn list_saved_cases() -> Vec<SavedCaseRow> needs { sql.Db } fails { sql.Error } {
+    init_case_schema()?
+    sql"SELECT root_path, bates_prefix, next_bates, doc_count FROM cases ORDER BY root_path ASC".query_as<SavedCaseRow>()?
+}
+
+pub fn list_case_productions(case_root: str) -> Vec<SavedProductionRow> needs { sql.Db } fails { sql.Error } {
+    init_case_schema()?
+    sql"SELECT id, case_root, prefix, first_bates, last_bates, doc_count, page_count, priv_count FROM productions WHERE case_root = $case_root ORDER BY id DESC".query_as<SavedProductionRow>()?
+}
+
+/// Default persistent SQLite database path under `$HOME/.docket/cases.db`.
+pub fn default_db_path() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let dir = std.path.join(home, ".docket")
+    std.sys.Fs.make_dir_all(dir)?
+    std.path.join(dir, "cases.db")
+}

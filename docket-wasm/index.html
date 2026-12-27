@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <title>Docket WASM v0.4 - Offline Relativity Load-File QA &amp; PII Redaction Gate</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --border: #252f42;
+      --border-hi: #3b4b68;
+      --text: #eef2f8;
+      --muted: #8b98b0;
+      --accent: #5b8cff;
+      --accent-bg: rgba(91, 140, 255, 0.14);
+      --ok: #22c55e;
+      --ok-bg: rgba(34, 197, 94, 0.13);
+      --bad: #ef4444;
+      --bad-bg: rgba(239, 68, 68, 0.13);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.13);
+      --radius: 14px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { -webkit-tap-highlight-color: transparent; background: var(--bg); overscroll-behavior-y: contain; }
+    body {
+      margin: 0; min-height: 100dvh;
+      background: radial-gradient(1100px 520px at 12% -10%, rgba(91, 140, 255, 0.11), transparent 60%), var(--bg);
+      color: var(--text); font: 14px/1.55 var(--sans);
+      padding: calc(18px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    .topbar {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+      padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
+    }
+    .brand { display: flex; flex-direction: column; gap: 5px; }
+    .brand-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    h1 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
+    .ver { font-size: 13px; color: var(--muted); font-weight: 600; }
+    .sub { color: var(--muted); font-size: 13px; max-width: 720px; }
+    .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 999px; font-size: 11px; font-weight: 600; user-select: none; white-space: nowrap;
+    }
+    .pill.ok { background: var(--ok-bg); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.3); }
+    .pill.info { background: var(--accent-bg); color: #a5c0ff; border: 1px solid rgba(91, 140, 255, 0.3); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+
+    /* Mode Tabs */
+    .tabs {
+      display: inline-flex; gap: 4px; padding: 4px; background: var(--surface);
+      border: 1px solid var(--border); border-radius: 12px; margin-bottom: 16px; max-width: 100%;
+    }
+    .tab-btn {
+      background: transparent; border: none; color: var(--muted); border-radius: 9px;
+      padding: 8px 14px; font: 600 13px/1.2 var(--sans); cursor: pointer; touch-action: manipulation;
+    }
+    .tab-btn.active { background: var(--accent); color: #fff; }
+    .hidden { display: none !important; }
+
+    .presets { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .presets-label { font-size: 12px; font-weight: 600; color: var(--muted); margin-right: 2px; }
+    button {
+      appearance: none; -webkit-appearance: none;
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 14px; font: 600 13px/1.2 var(--sans);
+      cursor: pointer; touch-action: manipulation; user-select: none;
+      transition: transform 0.08s ease, background 0.12s ease, border-color 0.12s ease;
+    }
+    button:active { transform: scale(0.975); background: var(--surface-2); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.chip { padding: 7px 12px; font-size: 12px; border-radius: 999px; }
+    button.chip.active { background: var(--accent-bg); border-color: rgba(91,140,255,0.55); color: #bfdbfe; }
+    @media (hover: hover) and (pointer: fine) {
+      button:hover { border-color: var(--border-hi); background: var(--surface-2); }
+      button.primary:hover { filter: brightness(1.08); background: var(--accent); border-color: var(--accent); }
+      .tab-btn:hover:not(.active) { color: var(--text); background: var(--surface-2); }
+    }
+
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 780px) { .grid { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .card.dragover { border-color: var(--accent); background: rgba(91, 140, 255, 0.08); }
+    .drop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .drop-title { font-size: 12px; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); }
+    .file-btn {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: var(--muted);
+      border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; cursor: pointer;
+    }
+    .file-btn input { display: none; }
+    textarea {
+      width: 100%; height: 190px; background: #0c1018; color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px;
+      font: 12.5px/1.5 var(--mono); resize: vertical; outline: none;
+    }
+    textarea:focus { border-color: var(--accent); }
+    @media (pointer: coarse) { textarea { font-size: 16px; height: 155px; } }
+
+    .actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 14px 0; }
+    .actions-left, .actions-right { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+    .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 14px; }
+    @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 11px 13px; }
+    .kpi-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .kpi-val { font-size: 20px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .kpi-val.ok { color: var(--ok); }
+    .kpi-val.bad { color: var(--bad); }
+    .kpi-val.warn { color: var(--warn); }
+
+    .result-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+    .result-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 11px 14px; border-radius: 10px; font-weight: 600; margin-bottom: 12px;
+    }
+    .result-banner.ok { background: var(--ok-bg); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.3); }
+    .result-banner.bad { background: var(--bad-bg); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.3); }
+    .result-banner.warn { background: var(--warn-bg); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .err-list { display: flex; flex-direction: column; gap: 8px; }
+    .err-item {
+      background: #0c1018; border: 1px solid rgba(239, 68, 68, 0.25); border-left: 3px solid var(--bad);
+      border-radius: 8px; padding: 9px 12px; font: 12.5px/1.45 var(--mono); color: #fecaca; word-break: break-word;
+    }
+    .pii-item {
+      background: #0c1018; border: 1px solid rgba(245, 158, 11, 0.3); border-left: 3px solid var(--warn);
+      border-radius: 8px; padding: 10px 12px; font: 12.5px/1.45 var(--mono); color: #fef3c7; word-break: break-word;
+    }
+    .pii-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+    .badge {
+      display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 700;
+      background: rgba(245, 158, 11, 0.2); color: #fcd34d;
+    }
+    .redacted-pre {
+      margin: 12px 0 0; background: #0c1018; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px; font: 12.5px/1.5 var(--mono); color: #cbd5e1; white-space: pre-wrap; word-break: break-word;
+    }
+    .footer {
+      margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      color: var(--muted); font-size: 12px;
+    }
+    .footer strong { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-row">
+          <h1>Docket WASM <span class="ver">v0.4</span></h1>
+          <span class="pill info" id="wasmMeta">Blood wasm32 &bull; Loading...</span>
+        </div>
+        <div class="sub">Offline Relativity Concordance <code>.DAT</code> + Opticon <code>.OPT</code> load-file QA and Pre-Production PII Redaction Gate (SSN, Luhn Credit Card, ABA Routing, EIN).</div>
+      </div>
+      <div class="pills">
+        <span class="pill ok"><span class="dot"></span>0 Bytes Uploaded</span>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" id="tabLoadfile" role="tab">Load-File QA (.DAT / .OPT)</button>
+      <button class="tab-btn" id="tabPii" role="tab">Pre-Production PII &amp; Redaction Gate</button>
+    </nav>
+
+    <!-- MODE 1: LOAD-FILE QA -->
+    <div id="panelLoadfile">
+      <div class="presets">
+        <span class="presets-label">Try sample:</span>
+        <button class="chip active" id="sampleBroken">Broken Production (Gap + Orphan)</button>
+        <button class="chip" id="sampleClean">Clean Production (3 Docs)</button>
+        <button class="chip" id="sampleDup">Duplicate Bates Overlap</button>
+      </div>
+
+      <div class="grid">
+        <section class="card" id="datCard">
+          <div class="drop-head">
+            <span class="drop-title">Concordance .DAT Metadata</span>
+            <label class="file-btn">Choose .DAT<input type="file" id="datFile" accept=".dat,.csv,.txt" /></label>
+          </div>
+          <textarea id="dat" spellcheck="false" autocapitalize="none" autocorrect="off"></textarea>
+        </section>
+
+        <section class="card" id="optCard">
+          <div class="drop-head">
+            <span class="drop-title">Opticon .OPT Page Map</span>
+            <label class="file-btn">Choose .OPT<input type="file" id="optFile" accept=".opt,.csv,.txt" /></label>
+          </div>
+          <textarea id="opt" spellcheck="false" autocapitalize="none" autocorrect="off"></textarea>
+        </section>
+      </div>
+
+      <div class="actions">
+        <div class="actions-left">
+          <button class="primary" id="runBtn">Validate Load Files</button>
+          <button id="copyBtn">Copy Summary</button>
+          <button id="csvBtn">Download QA CSV</button>
+        </div>
+        <div class="actions-right">
+          <span style="color:var(--muted);font-size:12px;" id="fileStatus">Drag &amp; drop .DAT / .OPT files onto either card</span>
+        </div>
+      </div>
+
+      <section class="kpis">
+        <div class="kpi"><div class="kpi-label">Verdict</div><div class="kpi-val" id="kStatus">--</div></div>
+        <div class="kpi"><div class="kpi-label">DAT Docs</div><div class="kpi-val" id="kDocs">0</div></div>
+        <div class="kpi"><div class="kpi-label">OPT Pages</div><div class="kpi-val" id="kPages">0</div></div>
+        <div class="kpi"><div class="kpi-label">Doc Breaks</div><div class="kpi-val" id="kBreaks">0</div></div>
+        <div class="kpi"><div class="kpi-label">WASM Time</div><div class="kpi-val" id="kTime">--</div></div>
+      </section>
+
+      <section class="result-box" id="out">Loading freestanding Blood WebAssembly module...</section>
+    </div>
+
+    <!-- MODE 2: PRE-PRODUCTION PII & REDACTION GATE -->
+    <div id="panelPii" class="hidden">
+      <div class="presets">
+        <span class="presets-label">Try sample:</span>
+        <button class="chip active" id="piiSampleHit">Settlement Exhibit (SSN + Card + ABA + EIN)</button>
+        <button class="chip" id="piiSampleClean">Clean NDA (Zero PII)</button>
+      </div>
+
+      <section class="card" id="piiCard">
+        <div class="drop-head">
+          <span class="drop-title">Exhibit / Production Text (Zero Network, Masked Reports)</span>
+          <label class="file-btn">Choose .TXT/.MD<input type="file" id="piiFile" accept=".txt,.md,.csv,.eml" /></label>
+        </div>
+        <textarea id="piiInput" spellcheck="false" autocapitalize="none" autocorrect="off"></textarea>
+      </section>
+
+      <div class="actions">
+        <div class="actions-left">
+          <button class="primary" id="runPiiBtn">Scan &amp; Redact PII</button>
+          <button id="dlRedactedBtn">Download Redacted .TXT</button>
+        </div>
+        <div class="actions-right">
+          <span style="color:var(--muted);font-size:12px;" id="piiStatus">Validates SSA SSN rules, Luhn mod-10 cards, and Federal Reserve ABA 3-7-1 checksums</span>
+        </div>
+      </div>
+
+      <section class="kpis">
+        <div class="kpi"><div class="kpi-label">Gate</div><div class="kpi-val" id="pGate">--</div></div>
+        <div class="kpi"><div class="kpi-label">SSNs</div><div class="kpi-val" id="pSsn">0</div></div>
+        <div class="kpi"><div class="kpi-label">Cards (Luhn)</div><div class="kpi-val" id="pCc">0</div></div>
+        <div class="kpi"><div class="kpi-label">ABA / EIN</div><div class="kpi-val" id="pBank">0</div></div>
+        <div class="kpi"><div class="kpi-label">WASM Time</div><div class="kpi-val" id="pTime">--</div></div>
+      </section>
+
+      <section class="result-box" id="piiOut">Click "Scan &amp; Redact PII" to audit.</section>
+    </div>
+
+    <footer class="footer">
+      <div><strong>Engine:</strong> Pure Blood <code>wasm32-unknown-unknown</code> &bull; Zero host imports &bull; Zero network calls</div>
+      <div>Handles UTF-8 &amp; Windows-1252 (<code>0xFE</code>) Concordance files + SSA/Luhn/ABA PII verification</div>
+    </footer>
+  </div>
+
+  <script type="module">
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const datEl = document.getElementById('dat');
+    const optEl = document.getElementById('opt');
+    const outEl = document.getElementById('out');
+    const piiIn = document.getElementById('piiInput');
+    const piiOut = document.getElementById('piiOut');
+    const metaEl = document.getElementById('wasmMeta');
+    const fileStatus = document.getElementById('fileStatus');
+
+    const resp = await fetch('./docket_validator.wasm');
+    const wasmBytes = await resp.arrayBuffer();
+    const mod = await WebAssembly.compile(wasmBytes);
+    const imports = WebAssembly.Module.imports(mod);
+    const inst = await WebAssembly.instantiate(mod, {});
+    const ex = inst.exports;
+    metaEl.textContent = `Blood wasm32 • ${(wasmBytes.byteLength / 1024).toFixed(1)} KB raw • ${imports.length} imports`;
+
+    let lastResult = null, lastMs = '0.00', lastPii = null;
+
+    function runValidate() {
+      const t0 = performance.now();
+      const d = enc.encode(datEl.value), o = enc.encode(optEl.value);
+      const pd = ex.blood_alloc(Math.max(1, d.length), 16);
+      const po = ex.blood_alloc(Math.max(1, o.length), 16);
+      const cap = 131072, pout = ex.blood_alloc(cap, 16);
+      new Uint8Array(ex.memory.buffer, pd, d.length).set(d);
+      new Uint8Array(ex.memory.buffer, po, o.length).set(o);
+      const n = ex.docket_wasm_validate(pd, d.length, po, o.length, pout, cap);
+      const res = JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, pout, n)));
+      ex.blood_free(pd, Math.max(1, d.length));
+      ex.blood_free(po, Math.max(1, o.length));
+      ex.blood_free(pout, cap);
+
+      lastResult = res; lastMs = (performance.now() - t0).toFixed(2);
+      const kStatus = document.getElementById('kStatus');
+      kStatus.textContent = res.ok ? 'PASS' : 'FAIL';
+      kStatus.className = 'kpi-val ' + (res.ok ? 'ok' : 'bad');
+      document.getElementById('kDocs').textContent = res.dat_docs;
+      document.getElementById('kPages').textContent = res.opt_pages;
+      document.getElementById('kBreaks').textContent = res.opt_doc_breaks;
+      document.getElementById('kTime').textContent = `${lastMs} ms`;
+
+      if (res.ok) {
+        outEl.innerHTML = `<div class="result-banner ok"><span>PASS: Zero Bates gaps, zero duplicates, exact DAT/OPT page bijection.</span><span>${res.dat_docs} docs / ${res.opt_pages} pages</span></div>`;
+      } else {
+        const items = res.errors.map(e => `<div class="err-item">${esc(e)}</div>`).join('');
+        outEl.innerHTML = `<div class="result-banner bad"><span>FAIL: ${res.error_count} load-file defect(s) caught before Relativity import</span><span>${lastMs} ms</span></div><div class="err-list">${items}</div>`;
+      }
+    }
+
+    function runPiiAudit() {
+      const t0 = performance.now();
+      const b = enc.encode(piiIn.value);
+      const pb = ex.blood_alloc(Math.max(1, b.length), 16);
+      const cap = Math.max(131072, b.length * 2 + 65536);
+      const pout = ex.blood_alloc(cap, 16);
+      new Uint8Array(ex.memory.buffer, pb, b.length).set(b);
+      const n = ex.docket_wasm_audit_pii(pb, b.length, pout, cap);
+      const res = JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, pout, n)));
+      ex.blood_free(pb, Math.max(1, b.length));
+      ex.blood_free(pout, cap);
+      const ms = (performance.now() - t0).toFixed(2);
+      lastPii = res;
+
+      const pGate = document.getElementById('pGate');
+      pGate.textContent = res.clean ? 'CLEAN' : 'HOLD';
+      pGate.className = 'kpi-val ' + (res.clean ? 'ok' : 'warn');
+      document.getElementById('pSsn').textContent = res.ssn_count;
+      document.getElementById('pCc').textContent = res.cc_count;
+      document.getElementById('pBank').textContent = res.aba_count + res.ein_count;
+      document.getElementById('pTime').textContent = `${ms} ms`;
+
+      if (res.clean) {
+        piiOut.innerHTML = `<div class="result-banner ok"><span>CLEAN: Zero unredacted SSN, Luhn Card, ABA Routing, or EIN patterns detected.</span><span>${ms} ms</span></div>`;
+      } else {
+        const cards = res.findings.map(f =>
+          `<div class="pii-item"><div class="pii-head"><span class="badge">${esc(f.kind)}</span><span>Line ${f.line}</span><strong>${esc(f.masked)}</strong></div><div>${esc(f.snippet)}</div></div>`
+        ).join('');
+        piiOut.innerHTML = `<div class="result-banner warn"><span>HOLD FOR REDACTION: ${res.total_findings} verified PII item(s) caught before opposing-counsel export</span><span>${ms} ms</span></div><div class="err-list">${cards}</div><div style="margin-top:14px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;">Safe Redacted Output Preview</div><pre class="redacted-pre">${esc(res.redacted_text)}</pre>`;
+      }
+    }
+
+    // Tabs
+    const tabLoadfile = document.getElementById('tabLoadfile');
+    const tabPii = document.getElementById('tabPii');
+    const panelLoadfile = document.getElementById('panelLoadfile');
+    const panelPii = document.getElementById('panelPii');
+    tabLoadfile.onclick = () => {
+      tabLoadfile.classList.add('active'); tabPii.classList.remove('active');
+      panelLoadfile.classList.remove('hidden'); panelPii.classList.add('hidden');
+    };
+    tabPii.onclick = () => {
+      tabPii.classList.add('active'); tabLoadfile.classList.remove('active');
+      panelPii.classList.remove('hidden'); panelLoadfile.classList.add('hidden');
+      runPiiAudit();
+    };
+
+    function wireDrop(cardId, inputId, targetEl, label, cb) {
+      const card = document.getElementById(cardId), input = document.getElementById(inputId);
+      const loadFile = async (file) => {
+        if (!file) return;
+        const buf = new Uint8Array(await file.arrayBuffer());
+        let text;
+        try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+        catch { text = new TextDecoder('windows-1252').decode(buf); }
+        targetEl.value = text;
+        fileStatus.textContent = `Loaded ${label}: ${file.name} (${(buf.length / 1024).toFixed(1)} KB, local only)`;
+        cb();
+      };
+      input.onchange = () => loadFile(input.files[0]);
+      card.addEventListener('dragover', (e) => { e.preventDefault(); card.classList.add('dragover'); });
+      card.addEventListener('dragleave', () => card.classList.remove('dragover'));
+      card.addEventListener('drop', (e) => { e.preventDefault(); card.classList.remove('dragover'); loadFile(e.dataTransfer.files[0]); });
+    }
+    wireDrop('datCard', 'datFile', datEl, '.DAT', runValidate);
+    wireDrop('optCard', 'optFile', optEl, '.OPT', runValidate);
+    wireDrop('piiCard', 'piiFile', piiIn, 'Document', runPiiAudit);
+
+    const setActive = (ids, active) => ids.forEach(id => document.getElementById(id).classList.toggle('active', id === active));
+
+    document.getElementById('sampleBroken').onclick = () => {
+      setActive(['sampleBroken', 'sampleClean', 'sampleDup'], 'sampleBroken');
+      datEl.value = "þBEGBATESþ\x14þENDBATESþ\x14þFILENAMEþ\nþABC000001þ\x14þABC000002þ\x14þcontract.pdfþ\nþABC000005þ\x14þABC000005þ\x14þaddendum.docxþ";
+      optEl.value = "ABC000001,VOL001,IMAGES\\001\\ABC000001.tif,Y,,,2\nABC000002,VOL001,IMAGES\\001\\ABC000002.tif,,,,\nABC000099,VOL001,IMAGES\\001\\ABC000099.tif,Y,,,1";
+      runValidate();
+    };
+    document.getElementById('sampleClean').onclick = () => {
+      setActive(['sampleBroken', 'sampleClean', 'sampleDup'], 'sampleClean');
+      datEl.value = "þBEGBATESþ\x14þENDBATESþ\x14þPGCOUNTþ\x14þFILENAMEþ\nþDOCKET000001þ\x14þDOCKET000002þ\x14þ2þ\x14þ01-known-confidentiality.txtþ\nþDOCKET000003þ\x14þDOCKET000003þ\x14þ1þ\x14þ03-return-and-destruction.docxþ\nþDOCKET000004þ\x14þDOCKET000004þ\x14þ1þ\x14þ04-third-party-nda.pdfþ";
+      optEl.value = "DOCKET000001,VOL001,IMAGES\\001\\DOCKET000001.tif,Y,,,2\nDOCKET000002,VOL001,IMAGES\\001\\DOCKET000002.tif,,,,\nDOCKET000003,VOL001,IMAGES\\001\\DOCKET000003.tif,Y,,,1\nDOCKET000004,VOL001,IMAGES\\001\\DOCKET000004.tif,Y,,,1";
+      runValidate();
+    };
+    document.getElementById('sampleDup').onclick = () => {
+      setActive(['sampleBroken', 'sampleClean', 'sampleDup'], 'sampleDup');
+      datEl.value = "þBEGBATESþ\x14þENDBATESþ\x14þFILENAMEþ\nþMAT000001þ\x14þMAT000003þ\x14þmaster-agreement.pdfþ\nþMAT000003þ\x14þMAT000004þ\x14þexhibit-a.pdfþ";
+      optEl.value = "MAT000001,VOL001,IMG\\1.tif,Y,,,3\nMAT000002,VOL001,IMG\\2.tif,,,,\nMAT000003,VOL001,IMG\\3.tif,,,,\nMAT000003,VOL001,IMG\\3b.tif,Y,,,2\nMAT000004,VOL001,IMG\\4.tif,,,,";
+      runValidate();
+    };
+    document.getElementById('piiSampleHit').onclick = () => {
+      setActive(['piiSampleHit', 'piiSampleClean'], 'piiSampleHit');
+      piiIn.value = "EXHIBIT C - ESCROW & SETTLEMENT SCHEDULE\nClaimant Tax ID / SSN: 123-45-6789\nRetainer Corporate Visa: 4111-1111-1111-1111\nEscrow Wire ABA Routing: 021000021 (JPMorgan Chase NY)\nDefendant Employer EIN: 84-1234567\nBates Ref: MAT000042 (should NOT trigger false positive)\nInvalid Luhn sequence: 4111-1111-1111-1112 (should NOT trigger)";
+      runPiiAudit();
+    };
+    document.getElementById('piiSampleClean').onclick = () => {
+      setActive(['piiSampleHit', 'piiSampleClean'], 'piiSampleClean');
+      piiIn.value = "SECTION 4. CONFIDENTIALITY.\nReceiving Party and its Affiliates shall hold Confidential Information in strict confidence for five (5) years.\nBates Reference: DOCKET000001 - DOCKET000004.";
+      runPiiAudit();
+    };
+
+    document.getElementById('runBtn').onclick = runValidate;
+    document.getElementById('runPiiBtn').onclick = runPiiAudit;
+    document.getElementById('copyBtn').onclick = async () => {
+      if (!lastResult) return;
+      const txt = lastResult.ok
+        ? `Docket WASM QA: PASS (${lastResult.dat_docs} docs, ${lastResult.opt_pages} pages, ${lastMs} ms)`
+        : `Docket WASM QA: FAIL (${lastResult.error_count} errors)\n` + lastResult.errors.map(e => `- ${e}`).join('\n');
+      await navigator.clipboard.writeText(txt);
+      fileStatus.textContent = 'Copied QA summary to clipboard';
+    };
+    document.getElementById('csvBtn').onclick = () => {
+      if (!lastResult) return;
+      const rows = ['index,severity,message', ...lastResult.errors.map((e, i) => `${i + 1},ERROR,"${e.replace(/"/g, '""')}"`)];
+      if (lastResult.ok) rows.push('1,PASS,"Zero Bates gaps, zero duplicates, exact DAT/OPT bijection"');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([rows.join('\n')], { type: 'text/csv' }));
+      a.download = 'docket-loadfile-qa.csv';
+      a.click();
+    };
+    document.getElementById('dlRedactedBtn').onclick = () => {
+      if (!lastPii) return;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([lastPii.redacted_text], { type: 'text/plain' }));
+      a.download = 'exhibit.redacted.txt';
+      a.click();
+    };
+
+    document.getElementById('piiSampleHit').click();
+    document.getElementById('sampleBroken').click();
+  </script>
+</body>
+</html>

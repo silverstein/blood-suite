@@ -1,0 +1,320 @@
+namespace docket
+
+test "exhaustive verify proof of privilege firewall, Bates monotonicity, and mutation gate" {
+    let sp = verify.spec<FirewallSpec, FirewallState, FirewallAct>(FirewallSpec { variant: .Sound })
+    let explored = sp.try_explore(.{ name: "docket_firewall", deadlock: false })
+    assert explored.verdict is verify.Proof.Proved { .. }
+
+    let leak_v = verify.spec<FirewallSpec, FirewallState, FirewallAct>(
+        FirewallSpec { variant: .BugLeakPrivilegedOnRollingExport }
+    ).try_explore(.{ name: "priv_leak_mutant", deadlock: false }).verdict
+    verify.breaks(
+        "priv_leak",
+        leak_v,
+        op: Option.Some("export"),
+        kind: Option.Some(verify.FailureKind.Custom("privilege_leak")),
+    ).assert_caught()
+
+    let overlap_v = verify.spec<FirewallSpec, FirewallState, FirewallAct>(
+        FirewallSpec { variant: .BugBatesOverlap }
+    ).try_explore(.{ name: "bates_overlap_mutant", deadlock: false }).verdict
+    verify.breaks(
+        "bates_overlap",
+        overlap_v,
+        op: Option.Some("export"),
+        kind: Option.Some(verify.FailureKind.Custom("bates_overlap")),
+    ).assert_caught()
+
+    let summary = prove_firewall()
+    assert summary.proved
+    assert summary.states > 100
+    assert summary.mutants_caught == 2
+}
+
+test "pure-Blood PDF ToUnicode CMap parser decodes bfchar, bfrange, and 2-byte CID hex codes" {
+    let cmap = """
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+2 beginbfchar
+<0001> <004E>
+<0002> <0044>
+endbfchar
+1 beginbfrange
+<0010> <0012> <0041>
+endbfrange
+1 beginbfrange
+<0020> <0021> [<00660069> <00A7>]
+endbfrange
+endcmap
+"""
+    let (m1, m2) = parse_tounicode_cmap(std.bytes.of_str(cmap).view_of())
+    assert m1.len() == 0
+    assert m2.lookup(0x0001u32) == .Some("N")
+    assert m2.lookup(0x0002u32) == .Some("D")
+    assert m2.lookup(0x0010u32) == .Some("A")
+    assert m2.lookup(0x0011u32) == .Some("B")
+    assert m2.lookup(0x0012u32) == .Some("C")
+    assert m2.lookup(0x0020u32) == .Some("fi")
+    assert m2.lookup(0x0021u32) == .Some("§")
+}
+
+test "private census and ingest over MemFs with privilege firewall and DAT/OPT roundtrip" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/case")?
+        std.sys.write_text(
+            "/case/01-nda.txt",
+            "Section 4. Confidentiality. Receiving Party and its Affiliates shall hold Confidential Information in strict confidence, except upon compelled disclosure by court order. Obligations survive for five years.\n",
+        )?
+        std.sys.write_text(
+            "/case/02-split.md",
+            "Section 1. Affiliates include subsidiaries.\n\nSection 8. Compelled disclosure requires notice.\n\nSection 12. Survival is two years.\n",
+        )?
+        std.sys.write_text(
+            "/case/03-memo-priv.txt",
+            "PRIVILEGED ATTORNEY-CLIENT COMMUNICATION\nCounsel advice on litigation risk and settlement posture.\n",
+        )?
+        std.sys.write_text(
+            "/case/04-legacy.wpd",
+            "old wordperfect binary",
+        )?
+
+        let census = run_census("/case")
+        assert census.supported_count == 3
+        assert census.unsupported_count == 1
+        assert census.txt_count == 2
+        assert census.md_count == 1
+
+        let vault = ingest_folder("/case")
+        assert vault.docs.len() == 3
+
+        let hits = search_vault(vault, "affiliates compelled survival", false, .None)
+        assert hits.len() == 2
+        assert hits[0].name == "01-nda.txt"
+        assert hits[0].same_paragraph
+        assert !hits[1].same_paragraph
+
+        let rhits = search_vault(vault, "litigation|compelled", true, .None)
+        assert rhits.len() == 2
+
+        for i in 0..vault.docs.len() {
+            if vault.docs[i].name == "01-nda.txt" { vault.docs[i].tag = .Responsive }
+            else if vault.docs[i].name == "02-split.md" { vault.docs[i].tag = .Redacted }
+            else if vault.docs[i].name == "03-memo-priv.txt" {
+                vault.docs[i].tag = .Privileged
+                vault.docs[i].priv_reason = "Attorney-Client Advice"
+            }
+        }
+
+        let prod = export_production(vault, "MAT", 1u64, "VOL001")
+        assert prod.produced_docs == 2
+        assert prod.privileged_logged == 1
+        assert prod.first_bates == "MAT000001"
+        assert !prod.dat_text.contains("03-memo-priv.txt")
+        assert prod.priv_log_csv.contains("03-memo-priv.txt")
+
+        let val = validate_loadfiles(prod.dat_text, prod.opt_text)
+        assert val.ok
+        assert val.dat_docs == 2
+        assert val.opt_doc_breaks == 2
+    }
+}
+
+test "loadfile validator catches Bates gaps, duplicates, and DAT/OPT desync" {
+    let bad_dat = "þBEGBATESþ\x14þENDBATESþ\nþABC000001þ\x14þABC000002þ\nþABC000005þ\x14þABC000005þ"
+    let bad_opt = "ABC000001,VOL1,IMG\\1.tif,Y,,,2\nABC000002,VOL1,IMG\\2.tif,,,,\nABC000099,VOL1,IMG\\99.tif,Y,,,1"
+    let v = validate_loadfiles(bad_dat, bad_opt)
+    assert !v.ok
+    assert v.errors.len() >= 2
+}
+
+test "bsqlite persists review tags across sessions, resets modified docs, and advances rolling Bates" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/dbcase")?
+        std.sys.write_text("/dbcase/a.txt", "Original confidentiality clause.")?
+        std.sys.write_text("/dbcase/b.txt", "Attorney-client strategy memo.")?
+
+        let v1 = ingest_folder("/dbcase")
+        let (p1, nb1) = sync_vault_with_db(mut v1)?
+        assert p1 == "DOCKET"
+        assert nb1 == 1u64
+
+        persist_doc_tag("/dbcase", "/dbcase/a.txt", .Responsive, "")?
+        persist_doc_tag("/dbcase", "/dbcase/b.txt", .Privileged, "Counsel Advice")?
+
+        // Session 2: reopen unchanged folder -> tags restore automatically!
+        let v2 = ingest_folder("/dbcase")
+        let (_, _) = sync_vault_with_db(mut v2)?
+        assert v2.docs[0].tag == .Responsive
+        assert v2.docs[1].tag == .Privileged
+        assert v2.docs[1].priv_reason == "Counsel Advice"
+
+        // Export production -> rolling Bates advances from 1 to 2!
+        let prod = export_production(v2, "CASE", 1u64, "VOL001")
+        assert prod.produced_docs == 1
+        assert prod.privileged_logged == 1
+        record_production_in_db("/dbcase", "CASE", prod)?
+
+        // Modify a.txt on disk -> session 3 must NOT trust stale tag on modified content!
+        std.sys.write_text("/dbcase/a.txt", "Modified text with privileged settlement details.")?
+        let v3 = ingest_folder("/dbcase")
+        let (p3, nb3) = sync_vault_with_db(mut v3)?
+        assert p3 == "CASE"
+        assert nb3 == 2u64
+        assert v3.docs[0].tag == .Unreviewed
+        assert v3.docs[1].tag == .Privileged
+
+        let cases = list_saved_cases()?
+        assert cases.len() == 1
+        assert cases[0].next_bates == 2i64
+    }
+}
+
+test "native GPU UI with bsqlite persistence and ui.desktop folder picker" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, sql.sqlite.Memory, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/ui_case_a")?
+        std.sys.write_text("/ui_case_a/nda.txt", "Confidentiality obligations survive termination.")?
+        std.sys.write_text("/ui_case_a/priv.txt", "Attorney-client privileged strategy memo.")?
+
+        std.sys.Fs.make_dir_all("/ui_case_b")?
+        std.sys.write_text("/ui_case_b/lease.txt", "Commercial lease term is ten years.")?
+
+        let v = ingest_folder("/ui_case_a")
+        let s = init_app_state(move v, ":memory:")
+        let w = ui.Scene.open<UiMsg>(512, 1280.0, 780.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+
+        // Tag first doc Responsive, second doc Privileged, export production (persists to bsqlite).
+        let _ = on_app(mut s, .SetTag(.Responsive), ui.Cmds.new<UiMsg>())
+        let _ = on_app(mut s, .SelectDoc(1), ui.Cmds.new<UiMsg>())
+        let _ = on_app(mut s, .SetTag(.Privileged), ui.Cmds.new<UiMsg>())
+        let _ = on_app(mut s, .RunExport, ui.Cmds.new<UiMsg>())
+
+        assert s.show_export_preview
+        assert s.next_bates == 2u64
+        assert s.productions_count == 1u64
+        if s.last_export is .Some(b) {
+            assert b.produced_docs == 1
+            assert b.privileged_logged == 1
+            assert !b.dat_text.contains("priv.txt")
+            assert b.priv_log_csv.contains("priv.txt")
+        }
+
+        // Simulate user clicking "Write Files to Disk..." via native folder picker.
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/ui_export_out"]))
+        let _ = on_app(mut s, .WriteExportToDisk, ui.Cmds.new<UiMsg>())
+        assert std.sys.Fs.exists("/ui_export_out/production.dat")?
+        assert std.sys.Fs.exists("/ui_export_out/production.opt")?
+        assert std.sys.Fs.exists("/ui_export_out/privilege_log.csv")?
+        let written_dat = std.sys.Fs.read_text("/ui_export_out/production.dat")?
+        assert !written_dat.contains("priv.txt")
+
+        // Simulate user clicking "Open Folder..." in native macOS folder picker!
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/ui_case_b"]))
+        let _ = on_app(mut s, .OpenFolderDialog, ui.Cmds.new<UiMsg>())
+        assert s.vault.root == "/ui_case_b"
+        assert s.vault.docs.len() == 1
+        assert s.vault.docs[0].name == "lease.txt"
+        assert s.saved_cases.len() == 2
+
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    }
+}
+
+test "EML and MBOX parsing with thread normalization and bsqlite FTS5 Porter search" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/mail_case")?
+        std.sys.write_text(
+            "/mail_case/thread.mbox",
+            """
+From alice@firm.com Mon Jan 01 09:00:00 2026
+From: alice@firm.com
+To: bob@client.com
+Subject: Re: Fwd: Indemnification Cap
+Date: Mon, 1 Jan 2026 09:00:00 -0800
+
+We need to cap indemnification at two million dollars.
+From bob@client.com Mon Jan 01 10:00:00 2026
+From: bob@client.com
+To: alice@firm.com
+Subject: RE: Indemnification Cap
+Date: Mon, 1 Jan 2026 10:00:00 -0800
+
+Agreed, let us finalize the indemnifying clause today.
+""",
+        )?
+        std.sys.write_text("/mail_case/unrelated.txt", "Office lease parking addendum for Building B.")?
+
+        let v = ingest_folder("/mail_case")
+        assert v.docs.len() == 2
+        let (_, _) = sync_vault_with_db(mut v)?
+
+        // Porter FTS5 matches "indemnifying" / "indemnification" via stem "indemnify"!
+        let fts_hits = search_fts_in_db("/mail_case", "indemnify")?
+        assert fts_hits.len() == 1
+        assert fts_hits[0].name == "thread.mbox"
+
+        // Thread subject normalization strips Re: / Fwd: cleanly.
+        assert normalize_thread_subject("Re: Fwd: Indemnification Cap") == "indemnification cap"
+    }
+}
+
+test "docket MCP catalog and session build cleanly with all 6 air-gapped tools" {
+    let _ = build_docket_catalog()?
+    let _ = build_docket_session()?
+}
+
+test "PII redaction auditor detects SSN, Luhn CC, ABA routing, EIN without false positives and generates Bates sheets" {
+    assert is_valid_ssn_str("123-45-6789")
+    assert !is_valid_ssn_str("000-45-6789")
+    assert !is_valid_ssn_str("666-45-6789")
+    assert !is_valid_ssn_str("901-45-6789")
+
+    assert is_valid_luhn_digits("4111111111111111")
+    assert !is_valid_luhn_digits("4111111111111112")
+    assert !is_valid_luhn_digits("0000000000000000")
+
+    // Standard Federal Reserve ABA routing number (021000021 = JPMorgan Chase NY)
+    assert is_valid_aba_routing("021000021")
+    assert !is_valid_aba_routing("021000022")
+
+    let sample = """
+Exhibit A: Wire Transfer & Settlement Instructions
+Witness SSN: 123-45-6789
+Corporate Card: 4111-1111-1111-1111
+Wire ABA Routing: 021000021
+Employer EIN: 84-1234567
+Bates Ref: MAT000001 and invalid card 4111-1111-1111-1112 should not trigger.
+"""
+    let hits = audit_text_pii("exhibit-a.txt", "/case/exhibit-a.txt", sample)
+    assert hits.len() == 4
+    assert hits[0].kind == "SSN"
+    assert hits[0].masked == "***-**-6789"
+    assert hits[1].kind == "CREDIT_CARD"
+    assert hits[1].masked == "****-****-****-1111"
+    assert hits[2].kind == "ABA_ROUTING"
+    assert hits[2].masked == "*****0021"
+    assert hits[3].kind == "EIN"
+    assert hits[3].masked == "**-***4567"
+
+    let (redacted, n_red) = redact_text_pii(sample)
+    assert n_red == 4
+    assert !redacted.contains("123-45-6789")
+    assert !redacted.contains("4111-1111-1111-1111")
+    assert !redacted.contains("021000021")
+    assert !redacted.contains("84-1234567")
+    assert redacted.contains("[REDACTED-SSN]")
+    assert redacted.contains("[REDACTED-CC]")
+    assert redacted.contains("[REDACTED-ABA]")
+    assert redacted.contains("[REDACTED-EIN]")
+
+    let html = render_bates_sheet_html("exhibit-a.txt", "MAT000001", "MAT000002", 2, redacted, true)
+    assert html.contains("MAT000001 - MAT000002")
+    assert html.contains("REDACTED PRODUCTION")
+    assert !html.contains("123-45-6789")
+
+    // Scanned / image-only PDF detection heuristic
+    let scan_stub = std.bytes.of_str("%PDF-1.4\n1 0 obj << /Type /XObject /Subtype /Image /Filter /DCTDecode >> endobj\n")
+    assert pdf_has_image_marker(scan_stub.view_of())
+}

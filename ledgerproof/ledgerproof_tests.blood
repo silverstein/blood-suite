@@ -1,0 +1,124 @@
+namespace ledgerproof
+
+test "exact scaled integer-cent parser handles iXBRL scale=6, commas, accounting parens, and sign flips" {
+    assert parse_scaled_cents("420.50", 6, false) == .Some(42050000000i64)
+    assert parse_scaled_cents("1,550.00", 6, false) == .Some(155000000000i64)
+    assert parse_scaled_cents("(195.00)", 6, false) == .Some(-19500000000i64)
+    assert parse_scaled_cents("195.00", 6, true) == .Some(-19500000000i64)
+    assert parse_scaled_cents("3.60", 0, false) == .Some(360i64)
+    assert format_usd_exact(42050000000i64) == "$420,500,000"
+    assert format_usd_exact(-125050i64) == "-$1,250.50"
+}
+
+test "clean 10-K Inline XBRL filing passes all Balance Sheet, Income Statement, Cash Flow, EPS, and Cross-Statement checks" {
+    let r = audit_filing_text(sample_clean_10k_ixbrl())
+    assert r.ok
+    assert r.format == "iXBRL"
+    assert r.entity == "APEX SEMICONDUCTOR CORP"
+    assert r.error_count == 0
+    assert r.summary.bs_balanced
+    assert r.summary.cf_balanced
+    assert r.rules_evaluated >= 20
+}
+
+test "pre-IPO S-1 draft catches balance sheet drift, DQC-0015 CostOfRevenue sign flip, anti-dilutive EPS, and Cash Flow tie-out break" {
+    let r = audit_filing_text(sample_broken_s1_ixbrl())
+    assert !r.ok
+    assert !r.summary.bs_balanced
+    assert !r.summary.cf_balanced
+    let has_bs = false
+    let has_cor_sign = false
+    let has_xst_cash = false
+    let has_antidil = false
+    let has_sh_dil = false
+    for i in 0..r.findings.len() {
+        let id = r.findings[i].rule_id
+        if id == "EFM-BS-001" { has_bs = true }
+        if id == "DQC-0015-05" { has_cor_sign = true }
+        if id == "EFM-XST-001" { has_xst_cash = true }
+        if id == "DQC-0041-01" { has_antidil = true }
+        if id == "DQC-0041-02" { has_sh_dil = true }
+    }
+    assert has_bs
+    assert has_cor_sign
+    assert has_xst_cash
+    assert has_antidil
+    assert has_sh_dil
+}
+
+test "SEC-JSON and CSV statement parsers catch $0.01 balance sheet drift and subset violations" {
+    let json_bad = """
+{
+  "entity": "DELTA BIO INC",
+  "form": "10-Q",
+  "period": "Q3-2025",
+  "facts": [
+    {"tag": "us-gaap:Assets", "value": "1000000.01"},
+    {"tag": "us-gaap:AssetsCurrent", "value": "1200000.00"},
+    {"tag": "us-gaap:Liabilities", "value": "400000.00"},
+    {"tag": "us-gaap:StockholdersEquity", "value": "600000.00"},
+    {"tag": "us-gaap:Revenues", "value": "250000.00"},
+    {"tag": "us-gaap:NetIncomeLoss", "value": "40000.00"}
+  ]
+}
+"""
+    let rj = audit_filing_text(json_bad)
+    assert !rj.ok
+    assert rj.format == "SEC-JSON"
+    let saw_cent_drift = false
+    let saw_subset = false
+    for i in 0..rj.findings.len() {
+        if rj.findings[i].rule_id == "EFM-BS-001" && rj.findings[i].delta == "$0.01" { saw_cent_drift = true }
+        if rj.findings[i].rule_id == "DQC-0015-09" { saw_subset = true }
+    }
+    assert saw_cent_drift
+    assert saw_subset
+
+    let csv_ok = """
+tag,value,unit
+Assets,500000,USD
+Liabilities,200000,USD
+StockholdersEquity,300000,USD
+Revenues,120000,USD
+NetIncomeLoss,18000,USD
+"""
+    let rc = audit_filing_text(csv_ok)
+    assert rc.ok
+    assert rc.format == "CSV"
+}
+
+test "exhaustive pkg/verify double-entry formal proof and 2/2 mutation gate" {
+    let sp = verify.spec<LedgerSpec, LedgerState, LedgerAct>(LedgerSpec { variant: .Sound })
+    let explored = sp.try_explore(.{ name: "ledgerproof_test", deadlock: false })
+    assert explored.verdict is verify.Proof.Proved { .. }
+
+    let m1 = verify.spec<LedgerSpec, LedgerState, LedgerAct>(
+        LedgerSpec { variant: .BugSingleSidedJournal }
+    ).try_explore(.{ name: "m1", deadlock: false }).verdict
+    verify.breaks(
+        "single_sided_journal",
+        m1,
+        op: Option.Some("credit_sale"),
+        kind: Option.Some(verify.FailureKind.Custom("balance_sheet_imbalance")),
+    ).assert_caught()
+
+    let m2 = verify.spec<LedgerSpec, LedgerState, LedgerAct>(
+        LedgerSpec { variant: .BugCashFlowDrift }
+    ).try_explore(.{ name: "m2", deadlock: false }).verdict
+    verify.breaks(
+        "cash_flow_drift",
+        m2,
+        op: Option.Some("cash_sale"),
+        kind: Option.Some(verify.FailureKind.Custom("cash_flow_reconciliation_break")),
+    ).assert_caught()
+
+    let p = prove_ledger()
+    assert p.proved
+    assert p.mutants_caught == 2
+    assert p.states > 20
+}
+
+test "ledgerproof MCP 4-tool catalog and session initialize cleanly" {
+    let _ = build_ledgerproof_catalog()?
+    let _ = build_ledgerproof_session()?
+}

@@ -1,0 +1,431 @@
+namespace docket
+
+// Pure-Blood pre-production PII & Sensitive Data Redaction Auditor +
+// Bates-Stamped Production Sheet Generator (`caps: []`).
+//
+// Detects:
+// - US Social Security Numbers (SSA area/group/serial validation)
+// - Payment Card Numbers (13-19 digits, strict Luhn mod-10 checksum)
+// - US Bank ABA Routing Numbers (9 digits, strict 3-7-1 checksum, context-gated)
+// - US Federal Employer Identification Numbers (EIN XX-XXXXXXX, context-gated)
+// - Scanned / image-only PDFs missing a searchable text layer (`needs_ocr`)
+//
+// Every audit finding masks sensitive digits before leaving memory so reports
+// never leak raw SSNs or card numbers.
+
+@derive(Copy, Eq, Show)
+pub enum PiiKind {
+    Ssn,
+    CreditCard,
+    AbaRouting,
+    Ein,
+}
+
+pub fn pii_label(k: PiiKind) -> str {
+    match k {
+        .Ssn => "SSN"
+        .CreditCard => "CREDIT_CARD"
+        .AbaRouting => "ABA_ROUTING"
+        .Ein => "EIN"
+    }
+}
+
+pub fn pii_token(k: PiiKind) -> str {
+    match k {
+        .Ssn => "[REDACTED-SSN]"
+        .CreditCard => "[REDACTED-CC]"
+        .AbaRouting => "[REDACTED-ABA]"
+        .Ein => "[REDACTED-EIN]"
+    }
+}
+
+@derive(std.Json)
+pub struct PiiFinding {
+    pub doc_name: str
+    pub doc_path: str
+    pub kind: str
+    pub masked: str
+    pub line: u64
+    pub snippet: str
+}
+
+@derive(std.Json)
+pub struct PiiAuditReport {
+    pub docs_scanned: u64
+    pub docs_with_pii: u64
+    pub total_findings: u64
+    pub ssn_count: u64
+    pub cc_count: u64
+    pub aba_count: u64
+    pub ein_count: u64
+    pub ocr_needed_docs: Vec<str>
+    pub findings: Vec<PiiFinding>
+    pub csv_report: str
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// Strict Luhn mod-10 check on an ASCII digit string (13..19 digits).
+pub fn is_valid_luhn_digits(digits: str) -> bool {
+    let n = digits.len()
+    if n < 13 || n > 19 { return false }
+    // Reject all-same digits (e.g. 0000000000000000)
+    let all_same = true
+    let first = digits.byte(0)
+    for i in 1..n {
+        if digits.byte(i) != first {
+            all_same = false
+            break
+        }
+    }
+    if all_same { return false }
+    // Common payment card IIN prefixes: 3 (Amex/Diners), 4 (Visa), 5 (MC), 6 (Discover)
+    if first < 51u8 || first > 54u8 { return false }
+    let sum: u64 = 0
+    let dbl = false
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = digits.byte(i)
+        if !is_ascii_digit(b) { return false }
+        let d = (b - 48u8).to_u64()
+        if dbl {
+            let v = d * 2u64
+            sum += if v > 9u64 { v - 9u64 } else { v }
+        } else {
+            sum += d
+        }
+        dbl = !dbl
+    }
+    (sum % 10u64) == 0u64
+}
+
+/// Strict US ABA 9-digit routing number checksum:
+/// (3*(d0+d3+d6) + 7*(d1+d4+d7) + 1*(d2+d5+d8)) mod 10 == 0,
+/// plus valid Federal Reserve routing district prefix (01..12, 21..32, 61..72, 80).
+pub fn is_valid_aba_routing(digits: str) -> bool {
+    if digits.len() != 9 { return false }
+    let d: Vec<u64> = []
+    for i in 0..9u64 {
+        let b = digits.byte(i)
+        if !is_ascii_digit(b) { return false }
+        d.push((b - 48u8).to_u64())
+    }
+    let prefix = d[0] * 10u64 + d[1]
+    let valid_prefix = (prefix >= 1 && prefix <= 12)
+        || (prefix >= 21 && prefix <= 32)
+        || (prefix >= 61 && prefix <= 72)
+        || prefix == 80
+    if !valid_prefix { return false }
+    let chk = 3u64 * (d[0] + d[3] + d[6]) + 7u64 * (d[1] + d[4] + d[7]) + (d[2] + d[5] + d[8])
+    (chk % 10u64) == 0u64
+}
+
+/// Validate SSA area/group/serial rules for an SSN string formatted `AAA-GG-SSSS`.
+pub fn is_valid_ssn_str(s: str) -> bool {
+    if s.len() != 11 { return false }
+    if s.byte(3) != 45u8 || s.byte(6) != 45u8 { return false }
+    for i in 0..11u64 {
+        if i == 3 || i == 6 { continue }
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    let area: u64 = (s.byte(0) - 48u8).to_u64() * 100u64
+        + (s.byte(1) - 48u8).to_u64() * 10u64
+        + (s.byte(2) - 48u8).to_u64()
+    let grp: u64 = (s.byte(4) - 48u8).to_u64() * 10u64
+        + (s.byte(5) - 48u8).to_u64()
+    let ser: u64 = (s.byte(7) - 48u8).to_u64() * 1000u64
+        + (s.byte(8) - 48u8).to_u64() * 100u64
+        + (s.byte(9) - 48u8).to_u64() * 10u64
+        + (s.byte(10) - 48u8).to_u64()
+    if area == 0 || area == 666 || area >= 900 { return false }
+    if grp == 0 || ser == 0 { return false }
+    true
+}
+
+fn is_valid_ein_str(s: str) -> bool {
+    if s.len() != 10 { return false }
+    if s.byte(2) != 45u8 { return false }
+    for i in 0..10u64 {
+        if i == 2 { continue }
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    let p = (s.byte(0) - 48u8).to_u64() * 10u64 + (s.byte(1) - 48u8).to_u64()
+    p >= 10 && p <= 99 && p != 17 && p != 18 && p != 19 && p != 28 && p != 29 && p != 49 && p != 69 && p != 70 && p != 78 && p != 79 && p != 89
+}
+
+struct PiiSpan {
+    start: u64
+    end: u64
+    kind: PiiKind
+    masked: str
+}
+
+fn mask_last4(digits: str, kind: PiiKind) -> str {
+    let n = digits.len()
+    let tail = if n >= 4 { digits[(n - 4)..n].clone() } else { digits.clone() }
+    match kind {
+        .Ssn => "***-**-${tail}"
+        .CreditCard => "****-****-****-${tail}"
+        .AbaRouting => "*****${tail}"
+        .Ein => "**-***${tail}"
+    }
+}
+
+fn scan_line_spans(line: str) -> Vec<PiiSpan> {
+    let spans: Vec<PiiSpan> = []
+    let lo = ascii_lower(line)
+    let has_aba_ctx = lo.contains("routing") || lo.contains("aba") || lo.contains("wire") || lo.contains("ach") || lo.contains("bank")
+    let has_ein_ctx = lo.contains("ein") || lo.contains("tax id") || lo.contains("tin") || lo.contains("fein") || lo.contains("employer")
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if !is_ascii_digit(b) {
+            i += 1
+            continue
+        }
+        // Require non-word boundary before start of candidate token
+        if i > 0 && is_word_byte(line.byte(i - 1)) {
+            i += 1
+            continue
+        }
+        // 1. Check SSN: AAA-GG-SSSS (11 bytes)
+        if i + 11 <= n {
+            let after_ok = (i + 11 == n) || !is_word_byte(line.byte(i + 11))
+            if after_ok {
+                let cand = line[i..(i + 11)].clone()
+                if is_valid_ssn_str(cand) {
+                    let digits = cand.replace("-", "")
+                    spans.push(PiiSpan { start: i, end: i + 11, kind: .Ssn, masked: mask_last4(digits, .Ssn) })
+                    i += 11
+                    continue
+                }
+            }
+        }
+        // 2. Check EIN: XX-XXXXXXX (10 bytes, context-gated to avoid phone/order numbers)
+        if has_ein_ctx && i + 10 <= n {
+            let after_ok = (i + 10 == n) || !is_word_byte(line.byte(i + 10))
+            if after_ok {
+                let cand = line[i..(i + 10)].clone()
+                if is_valid_ein_str(cand) {
+                    let digits = cand.replace("-", "")
+                    spans.push(PiiSpan { start: i, end: i + 10, kind: .Ein, masked: mask_last4(digits, .Ein) })
+                    i += 10
+                    continue
+                }
+            }
+        }
+        // 3. Collect contiguous digit/dash/space run for Credit Card (13-19 digits, Luhn) or ABA (9 digits)
+        let j = i
+        let digits_buf = std.bytes.Bytes.new()
+        let last_digit_end = i
+        while j < n {
+            let c = line.byte(j)
+            if is_ascii_digit(c) {
+                digits_buf.push_byte(c)
+                j += 1
+                last_digit_end = j
+            } else if (c == 45u8 || c == 32u8) && j + 1 < n && is_ascii_digit(line.byte(j + 1)) {
+                j += 1
+            } else {
+                break
+            }
+        }
+        let dstr = match try digits_buf.to_str() {
+            .Ok(s) => s
+            .Err(_) => "0"
+        }
+        let after_ok = (last_digit_end == n) || !is_word_byte(line.byte(last_digit_end))
+        if after_ok && dstr.len() >= 13 && dstr.len() <= 19 && is_valid_luhn_digits(dstr) {
+            spans.push(PiiSpan { start: i, end: last_digit_end, kind: .CreditCard, masked: mask_last4(dstr, .CreditCard) })
+            i = last_digit_end
+            continue
+        }
+        if has_aba_ctx && after_ok && dstr.len() == 9 && last_digit_end == i + 9 && is_valid_aba_routing(dstr) {
+            spans.push(PiiSpan { start: i, end: last_digit_end, kind: .AbaRouting, masked: mask_last4(dstr, .AbaRouting) })
+            i = last_digit_end
+            continue
+        }
+        i = if last_digit_end > i { last_digit_end } else { i + 1 }
+    }
+    spans
+}
+
+fn redact_line_with_spans(line: str, spans: [PiiSpan]) -> str {
+    if spans.len == 0 { return line.clone() }
+    let out = std.bytes.Bytes.with_capacity(line.len() + 32)
+    let cursor: u64 = 0
+    for i in 0..spans.len {
+        let sp = spans[i]
+        if sp.start > cursor {
+            out.push_str(line[cursor..sp.start])
+        }
+        out.push_str(pii_token(sp.kind))
+        cursor = sp.end
+    }
+    if cursor < line.len() {
+        out.push_str(line[cursor..line.len()])
+    }
+    out.to_str() catch { std.Malformed { .. } => line.clone() }
+}
+
+/// Redact all verified SSN, Luhn Credit Card, ABA Routing, and EIN spans from text.
+/// Returns `(redacted_text, total_redactions)`.
+pub fn redact_text_pii(text: str) -> (str, u64) {
+    let lines = text.lines()
+    let out_lines: Vec<str> = []
+    let count: u64 = 0
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        let spans = scan_line_spans(ln)
+        count += spans.len()
+        out_lines.push(redact_line_with_spans(ln, spans.view_of()))
+    }
+    (std.text.join(out_lines, "\n"), count)
+}
+
+/// Scan a single document's extracted text for unredacted PII.
+/// Returns masked findings (never raw SSNs or card numbers).
+pub fn audit_text_pii(doc_name: str, doc_path: str, text: str) -> Vec<PiiFinding> {
+    let findings: Vec<PiiFinding> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        let spans = scan_line_spans(ln)
+        if spans.is_empty() { continue }
+        let safe_line = redact_line_with_spans(ln, spans.view_of()).trim()
+        let snip = if safe_line.len() > 140 {
+            let cut = safe_line.floor_char_boundary(140)
+            "${safe_line[0..cut]}..."
+        } else {
+            safe_line
+        }
+        for s_idx in 0..spans.len() {
+            let sp = spans[s_idx]
+            findings.push(PiiFinding {
+                doc_name: doc_name.clone()
+                doc_path: doc_path.clone()
+                kind: pii_label(sp.kind)
+                masked: sp.masked.clone()
+                line: i + 1u64
+                snippet: snip.clone()
+            })
+        }
+    }
+    findings
+}
+
+fn pii_csv_esc(s: str) -> str {
+    let clean = s.replace("\n", " ").replace("\r", " ")
+    if clean.contains(",") || clean.contains("\"") {
+        let q = "\""
+        q.push(clean.replace("\"", "\"\""))
+        q.push("\"")
+        q
+    } else {
+        clean
+    }
+}
+
+/// Audit an entire Docket Vault for unredacted PII and scanned/image-only PDFs needing OCR.
+pub fn audit_vault_pii(vault: Vault) -> PiiAuditReport {
+    let findings: Vec<PiiFinding> = []
+    let ocr_needed_docs: Vec<str> = []
+    let docs_with_pii: u64 = 0
+    let ssn_count: u64 = 0
+    let cc_count: u64 = 0
+    let aba_count: u64 = 0
+    let ein_count: u64 = 0
+    let csv_lines: Vec<str> = [
+        "DOC_NAME,KIND,MASKED_VALUE,LINE,REDACTED_CONTEXT"
+    ]
+
+    for i in 0..vault.docs.len() {
+        let d = vault.docs[i]
+        if d.format == .Pdf && (d.note.contains("OCR needed") || d.text.trim().len() < 20) {
+            ocr_needed_docs.push(d.name.clone())
+        }
+        let doc_hits = audit_text_pii(d.name, d.path, d.text)
+        if !doc_hits.is_empty() {
+            docs_with_pii += 1
+            for h_idx in 0..doc_hits.len() {
+                let f = doc_hits[h_idx]
+                if f.kind == "SSN" { ssn_count += 1 }
+                else if f.kind == "CREDIT_CARD" { cc_count += 1 }
+                else if f.kind == "ABA_ROUTING" { aba_count += 1 }
+                else if f.kind == "EIN" { ein_count += 1 }
+                csv_lines.push(
+                    "${pii_csv_esc(f.doc_name)},${f.kind},${pii_csv_esc(f.masked)},${f.line},${pii_csv_esc(f.snippet)}"
+                )
+                findings.push(PiiFinding {
+                    doc_name: f.doc_name.clone()
+                    doc_path: f.doc_path.clone()
+                    kind: f.kind.clone()
+                    masked: f.masked.clone()
+                    line: f.line
+                    snippet: f.snippet.clone()
+                })
+            }
+        }
+    }
+
+    PiiAuditReport {
+        docs_scanned: vault.docs.len()
+        docs_with_pii
+        total_findings: findings.len()
+        ssn_count
+        cc_count
+        aba_count
+        ein_count
+        ocr_needed_docs
+        findings
+        csv_report: std.text.join(csv_lines, "\n")
+    }
+}
+
+fn html_esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// Generate a print-ready Bates-stamped HTML production sheet for a produced document.
+pub fn render_bates_sheet_html(
+    doc_name: str,
+    beg_bates: str,
+    end_bates: str,
+    pages: u64,
+    text: str,
+    redacted: bool,
+) -> str {
+    let badge = if redacted { "REDACTED PRODUCTION" } else { "PRODUCED" }
+    let range = if beg_bates == end_bates { beg_bates.clone() } else { "${beg_bates} - ${end_bates}" }
+    let escaped_name = html_esc(doc_name)
+    let escaped_body = html_esc(text)
+    """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${range} | ${escaped_name}</title>
+<style>
+  @page { margin: 0.75in; }
+  body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #111; margin: 32px auto; max-width: 820px; }
+  .stamp { display: flex; justify-content: space-between; border-bottom: 2px solid #111; padding-bottom: 8px; margin-bottom: 18px; font-size: 12px; font-weight: 700; }
+  .foot { display: flex; justify-content: space-between; border-top: 2px solid #111; padding-top: 8px; margin-top: 24px; font-size: 12px; font-weight: 700; }
+  pre { white-space: pre-wrap; word-wrap: break-word; font-size: 12.5px; line-height: 1.55; }
+</style>
+</head>
+<body>
+  <div class="stamp"><span>DOCKET ${badge}</span><span>${escaped_name} (${pages}p)</span><span>BATES: ${range}</span></div>
+  <pre>${escaped_body}</pre>
+  <div class="foot"><span>CONFIDENTIAL / SUBJECT TO PROTECTIVE ORDER</span><span>${range}</span></div>
+</body>
+</html>
+"""
+}

@@ -1,0 +1,420 @@
+namespace claimcheck
+
+// SNIP Level 3 Financial Balancing + US Federal Public-Domain CMS Rules Engine (`caps: []`).
+// Supports 837P (Professional), 837I (Institutional UB-04), 835 (Remittance w/ CARC/RARC
+// translation), and 270/271 (Eligibility Inquiry & Benefit Response decoding).
+
+@derive(std.Json)
+pub struct ScrubFinding {
+    pub severity: str
+    pub rule_id: str
+    pub claim_id: str
+    pub segment_index: u64
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct ScrubReport {
+    pub transaction_type: str
+    pub ok: bool
+    pub claim_count: u64
+    pub total_billed_cents: i64
+    pub total_paid_cents: i64
+    pub error_count: u64
+    pub warning_count: u64
+    pub findings: Vec<ScrubFinding>
+    pub denials: Vec<TranslatedAdjustment>
+    pub eligibility: Option<Eligibility27x>
+}
+
+/// Official CMS NPI Luhn validation (10 ASCII digits; prefix `80840` contributes constant 24).
+pub fn is_valid_npi(npi: str) -> bool {
+    let s = npi.trim()
+    if s.len() != 10 { return false }
+    let sum: u64 = 24u64
+    for i in 0..9u64 {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        let d = (b - 48u8).to_u64()
+        if i % 2u64 == 0u64 {
+            let dbl = d * 2u64
+            sum += if dbl > 9u64 { dbl - 9u64 } else { dbl }
+        } else {
+            sum += d
+        }
+    }
+    let check_b = s.byte(9)
+    if check_b < 48u8 || check_b > 57u8 { return false }
+    let check_d = (check_b - 48u8).to_u64()
+    let expected = (10u64 - (sum % 10u64)) % 10u64
+    check_d == expected
+}
+
+/// Validate CDC/CMS ICD-10-CM code format (normalized without dot as transmitted in X12 HI segments).
+pub fn is_valid_icd10_x12(raw: str) -> bool {
+    let s = raw.trim().replace(".", "")
+    if s.len() < 3 || s.len() > 7 { return false }
+    let b0 = s.byte(0)
+    if b0 < 65u8 || b0 > 90u8 { return false }
+    let b1 = s.byte(1)
+    if b1 < 48u8 || b1 > 57u8 { return false }
+    let b2 = s.byte(2)
+    let b2_ok = (b2 >= 48u8 && b2 <= 57u8) || b2 == 65u8 || b2 == 66u8
+    if !b2_ok { return false }
+    for i in 3..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validate 4-digit institutional UB-04 Revenue Code (0001..0999 or 1000..3199).
+pub fn is_valid_revenue_code(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() != 4 { return false }
+    for i in 0..4u64 {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    let n: Option<u64> = try std.num.parse_u64(s)
+    match n {
+        .Some(v) => v >= 1u64 && v <= 3199u64
+        .None => false
+    }
+}
+
+fn has_distinct_modifier(mods: [str]) -> bool {
+    for i in 0..mods.len() {
+        let m = mods[i]
+        if m == "25" || m == "59" || m == "XE" || m == "XS" || m == "XP" || m == "XU" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn scrub_x12(raw: str) -> ScrubReport {
+    let ic = parse_x12(raw)
+    let findings: Vec<ScrubFinding> = []
+    let denials: Vec<TranslatedAdjustment> = []
+    let elig_opt: Option<Eligibility27x> = .None
+    let errors: u64 = 0
+    let warnings: u64 = 0
+
+    for i in 0..ic.parse_errors.len() {
+        errors += 1
+        findings.push(ScrubFinding {
+            severity: "ERROR"
+            rule_id: "SNIP1-ENV"
+            claim_id: ""
+            segment_index: 1
+            message: ic.parse_errors[i].clone()
+        })
+    }
+
+    let total_billed: i64 = 0
+    let total_paid: i64 = 0
+    let claim_count: u64 = 0
+    let tx_label = if ic.st_code.is_empty() { "UNKNOWN" } else { ic.st_code.clone() }
+
+    if ic.st_code == "837" {
+        let inst = is_institutional_837(ic)
+        tx_label = if inst { "837I" } else { "837P" }
+        let claims = extract_837_claims(ic)
+        claim_count = claims.len()
+        for ci in 0..claims.len() {
+            let c = claims[ci]
+            total_billed += c.total_charge_cents
+
+            if c.billing_npi.is_empty() {
+                errors += 1
+                findings.push(ScrubFinding {
+                    severity: "ERROR"
+                    rule_id: "CMS-NPI-MISSING"
+                    claim_id: c.claim_id.clone()
+                    segment_index: c.seg_index
+                    message: "Missing Billing Provider NPI (NM1*85*...*XX)"
+                })
+            } else if !is_valid_npi(c.billing_npi) {
+                errors += 1
+                findings.push(ScrubFinding {
+                    severity: "ERROR"
+                    rule_id: "CMS-NPI-LUHN"
+                    claim_id: c.claim_id.clone()
+                    segment_index: c.seg_index
+                    message: "Invalid Billing Provider NPI '${c.billing_npi}' (failed CMS 80840 Luhn check)"
+                })
+            }
+            if !c.rendering_npi.is_empty() && !is_valid_npi(c.rendering_npi) {
+                errors += 1
+                findings.push(ScrubFinding {
+                    severity: "ERROR"
+                    rule_id: "CMS-NPI-LUHN"
+                    claim_id: c.claim_id.clone()
+                    segment_index: c.seg_index
+                    message: "Invalid Rendering/Attending Provider NPI '${c.rendering_npi}' (failed CMS 80840 Luhn check)"
+                })
+            }
+
+            if c.is_institutional && c.facility_tob.is_empty() {
+                errors += 1
+                findings.push(ScrubFinding {
+                    severity: "ERROR"
+                    rule_id: "CMS-837I-TOB"
+                    claim_id: c.claim_id.clone()
+                    segment_index: c.seg_index
+                    message: "Institutional 837I claim missing CLM05 facility Type of Bill"
+                })
+            }
+
+            if c.diagnoses.is_empty() {
+                errors += 1
+                findings.push(ScrubFinding {
+                    severity: "ERROR"
+                    rule_id: "CMS-ICD10-MISSING"
+                    claim_id: c.claim_id.clone()
+                    segment_index: c.seg_index
+                    message: "Claim has no HI diagnosis code segment"
+                })
+            } else {
+                for di in 0..c.diagnoses.len() {
+                    if !is_valid_icd10_x12(c.diagnoses[di]) {
+                        errors += 1
+                        findings.push(ScrubFinding {
+                            severity: "ERROR"
+                            rule_id: "CMS-ICD10-FMT"
+                            claim_id: c.claim_id.clone()
+                            segment_index: c.seg_index
+                            message: "Malformed ICD-10-CM code '${c.diagnoses[di]}'"
+                        })
+                    }
+                }
+            }
+
+            if c.lines.is_empty() {
+                errors += 1
+                findings.push(ScrubFinding {
+                    severity: "ERROR"
+                    rule_id: "SNIP3-NO-LINES"
+                    claim_id: c.claim_id.clone()
+                    segment_index: c.seg_index
+                    message: "Claim has zero service lines (${if c.is_institutional { "SV2" } else { "SV1" }})"
+                })
+            }
+            let sum_lines: i64 = 0
+            for li in 0..c.lines.len() {
+                let ln = c.lines[li]
+                sum_lines += ln.charge_cents
+                if c.is_institutional && !is_valid_revenue_code(ln.revenue_code) {
+                    errors += 1
+                    findings.push(ScrubFinding {
+                        severity: "ERROR"
+                        rule_id: "CMS-837I-REVCODE"
+                        claim_id: c.claim_id.clone()
+                        segment_index: ln.seg_index
+                        message: "Invalid 837I UB-04 Revenue Code '${ln.revenue_code}' (expected 4-digit code 0001..3199)"
+                    })
+                }
+                if ln.charge_cents <= 0i64 {
+                    errors += 1
+                    findings.push(ScrubFinding {
+                        severity: "ERROR"
+                        rule_id: "SNIP3-NONPOS-LINE"
+                        claim_id: c.claim_id.clone()
+                        segment_index: ln.seg_index
+                        message: "Service line ${if ln.cpt.is_empty() { "Rev ${ln.revenue_code}" } else { "CPT ${ln.cpt}" }} has non-positive charge ${format_usd(ln.charge_cents)}"
+                    })
+                }
+                if ln.units == 0u64 {
+                    errors += 1
+                    findings.push(ScrubFinding {
+                        severity: "ERROR"
+                        rule_id: "SNIP3-ZERO-UNITS"
+                        claim_id: c.claim_id.clone()
+                        segment_index: ln.seg_index
+                        message: "Service line ${if ln.cpt.is_empty() { "Rev ${ln.revenue_code}" } else { "CPT ${ln.cpt}" }} has zero units"
+                    })
+                }
+                if !ln.cpt.is_empty() {
+                    if mue_limit_for_cpt(ln.cpt) is .Some(lim) && ln.units > lim {
+                        errors += 1
+                        findings.push(ScrubFinding {
+                            severity: "ERROR"
+                            rule_id: "CMS-NCCI-MUE"
+                            claim_id: c.claim_id.clone()
+                            segment_index: ln.seg_index
+                            message: "CMS MUE violation: CPT ${ln.cpt} billed ${ln.units} units (max allowed ${lim})"
+                        })
+                    }
+                }
+            }
+            if sum_lines != c.total_charge_cents {
+                let diff = c.total_charge_cents - sum_lines
+                let line_tag = if c.is_institutional { "SV203" } else { "SV102" }
+                errors += 1
+                findings.push(ScrubFinding {
+                    severity: "ERROR"
+                    rule_id: "SNIP3-CLM-BALANCE"
+                    claim_id: c.claim_id.clone()
+                    segment_index: c.seg_index
+                    message: "SNIP 3 balance failure: CLM02 (${format_usd(c.total_charge_cents)}) != SUM(${line_tag}) (${format_usd(sum_lines)}), delta ${format_usd(diff)}"
+                })
+            }
+
+            // Public CMS NCCI Procedure-to-Procedure edits (across 56 high-frequency pairs)
+            for a in 0..c.lines.len() {
+                for b in (a + 1)..c.lines.len() {
+                    let la = c.lines[a]
+                    let lb = c.lines[b]
+                    if la.cpt.is_empty() || lb.cpt.is_empty() { continue }
+                    if check_ncci_pair(la.cpt, lb.cpt) is .Some((allow_mod, reason)) {
+                        let bypassed = allow_mod
+                            && (has_distinct_modifier(la.modifiers.view_of())
+                                || has_distinct_modifier(lb.modifiers.view_of()))
+                        if !bypassed {
+                            errors += 1
+                            findings.push(ScrubFinding {
+                                severity: "ERROR"
+                                rule_id: "CMS-NCCI-PTP"
+                                claim_id: c.claim_id.clone()
+                                segment_index: lb.seg_index
+                                message: reason
+                            })
+                        } else {
+                            warnings += 1
+                            findings.push(ScrubFinding {
+                                severity: "WARN"
+                                rule_id: "CMS-NCCI-MOD"
+                                claim_id: c.claim_id.clone()
+                                segment_index: lb.seg_index
+                                message: "NCCI pair ${la.cpt}/${lb.cpt} bypassed by distinct-service modifier; verify chart documentation"
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    } else if ic.st_code == "835" {
+        let rem = extract_835_remit(ic)
+        claim_count = rem.claims.len()
+        let sum_clp_paid: i64 = 0
+        for ci in 0..rem.claims.len() {
+            let c = rem.claims[ci]
+            total_billed += c.billed_cents
+            total_paid += c.paid_cents
+            sum_clp_paid += c.paid_cents
+
+            let remark_texts: Vec<str> = []
+            for ri in 0..c.remarks.len() {
+                remark_texts.push(translate_rarc(c.remarks[ri]))
+            }
+
+            let sum_adj: i64 = 0
+            for ai in 0..c.adjustments.len() {
+                let adj = c.adjustments[ai]
+                sum_adj += adj.amount_cents
+                let (expl, act) = translate_carc(adj.reason)
+                let r_copy: Vec<str> = []
+                for k in 0..remark_texts.len() { r_copy.push(remark_texts[k].clone()) }
+                denials.push(TranslatedAdjustment {
+                    claim_id: c.claim_id.clone()
+                    group: adj.group.clone()
+                    group_meaning: translate_cas_group(adj.group)
+                    code: adj.reason.clone()
+                    amount: format_usd(adj.amount_cents)
+                    explanation: expl
+                    action: act
+                    remarks: r_copy
+                })
+            }
+            if c.paid_cents + sum_adj != c.billed_cents {
+                let delta = c.billed_cents - (c.paid_cents + sum_adj)
+                errors += 1
+                findings.push(ScrubFinding {
+                    severity: "ERROR"
+                    rule_id: "SNIP3-835-CLP-BALANCE"
+                    claim_id: c.claim_id.clone()
+                    segment_index: c.seg_index
+                    message: "SNIP 3 835 claim balance failure: CLP04 paid (${format_usd(c.paid_cents)}) + CAS adjustments (${format_usd(sum_adj)}) != CLP03 billed (${format_usd(c.billed_cents)}), delta ${format_usd(delta)}"
+                })
+            }
+        }
+        if sum_clp_paid != rem.bpr_total_cents {
+            errors += 1
+            findings.push(ScrubFinding {
+                severity: "ERROR"
+                rule_id: "SNIP3-835-BPR-BALANCE"
+                claim_id: ""
+                segment_index: 1
+                message: "SNIP 3 835 remittance balance failure: BPR02 (${format_usd(rem.bpr_total_cents)}) != SUM(CLP04) (${format_usd(sum_clp_paid)})"
+            })
+        }
+    } else if ic.st_code == "270" || ic.st_code == "271" {
+        let el = extract_27x_eligibility(ic)
+        if !el.provider_npi.is_empty() && !is_valid_npi(el.provider_npi) {
+            errors += 1
+            findings.push(ScrubFinding {
+                severity: "ERROR"
+                rule_id: "CMS-NPI-LUHN"
+                claim_id: el.trace_number.clone()
+                segment_index: 1
+                message: "Invalid Information Receiver Provider NPI '${el.provider_npi}' (failed CMS 80840 Luhn check)"
+            })
+        }
+        if el.subscriber_id.is_empty() && el.subscriber_name.is_empty() {
+            errors += 1
+            findings.push(ScrubFinding {
+                severity: "ERROR"
+                rule_id: "X12-27X-SUBSCRIBER"
+                claim_id: el.trace_number.clone()
+                segment_index: 1
+                message: "Missing subscriber NM1*IL segment in ${ic.st_code} transaction"
+            })
+        }
+        if ic.st_code == "270" && el.requested_service_types.is_empty() {
+            warnings += 1
+            findings.push(ScrubFinding {
+                severity: "WARN"
+                rule_id: "X12-270-NO-EQ"
+                claim_id: el.trace_number.clone()
+                segment_index: 1
+                message: "270 inquiry has no EQ service type code (defaulting to general health benefit coverage 30)"
+            })
+        }
+        if ic.st_code == "271" && el.benefits.is_empty() {
+            warnings += 1
+            findings.push(ScrubFinding {
+                severity: "WARN"
+                rule_id: "X12-271-NO-EB"
+                claim_id: el.trace_number.clone()
+                segment_index: 1
+                message: "271 response contains zero EB eligibility/benefit segments"
+            })
+        }
+        claim_count = el.benefits.len()
+        elig_opt = .Some(move el)
+    } else if !ic.st_code.is_empty() {
+        warnings += 1
+        findings.push(ScrubFinding {
+            severity: "WARN"
+            rule_id: "X12-TX-UNHANDLED"
+            claim_id: ""
+            segment_index: 1
+            message: "Envelope parsed cleanly, but ST01 transaction '${ic.st_code}' is not 837/835/270/271"
+        })
+    }
+
+    ScrubReport {
+        transaction_type: tx_label
+        ok: errors == 0
+        claim_count
+        total_billed_cents: total_billed
+        total_paid_cents: total_paid
+        error_count: errors
+        warning_count: warnings
+        findings
+        denials
+        eligibility: move elig_opt
+    }
+}

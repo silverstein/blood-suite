@@ -1,0 +1,479 @@
+namespace ledgerproof
+
+// Pure-Blood clean-room parser for SEC EDGAR financial filings (`caps: []`):
+// Supports:
+//   1. Inline XBRL (iXBRL HTML): <ix:nonFraction name="us-gaap:Assets" scale="6" sign="-">125.40</ix:nonFraction>
+//   2. XBRL XML Instance:        <us-gaap:Assets contextRef="FY2025" unitRef="USD">125400000</us-gaap:Assets>
+//   3. Compact Filing JSON:      {"entity":"...", "cik":"...", "form":"10-K", "period":"FY2025", "facts":[...]}
+//   4. Simple Statement CSV:     tag,period,value,unit
+//
+// All monetary facts are parsed into exact signed integer cents (`i64`) with zero floating-point drift.
+
+@derive(std.Json)
+pub struct RawJsonFact {
+    pub tag: str
+    pub value: str
+    pub unit: str = "USD"
+    pub period: str = ""
+    pub statement: str = ""
+}
+
+@derive(std.Json)
+pub struct RawJsonFiling {
+    pub entity: str = ""
+    pub cik: str = ""
+    pub form: str = "10-K"
+    pub period: str = ""
+    pub facts: Vec<RawJsonFact> = []
+}
+
+@derive(std.Json)
+pub struct FilingFact {
+    pub tag: str
+    pub canonical: str
+    pub raw_value: str
+    pub cents: i64
+    pub scale: i64
+    pub unit: str
+    pub period: str
+    pub statement: str
+    pub line: u64
+}
+
+pub struct ParsedFiling {
+    pub format: str
+    pub entity: str
+    pub cik: str
+    pub form: str
+    pub period: str
+    pub facts: Vec<FilingFact>
+    pub parse_errors: Vec<str>
+}
+
+pub fn ascii_lower_lp(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Normalize US-GAAP / DEI tag aliases to canonical LedgerProof concept names.
+pub fn canonicalize_tag(raw_tag: str) -> str {
+    let t = raw_tag.trim()
+    // Strip namespace prefix (us-gaap:, dei:, ifrs-full:, etc.)
+    let base = match try t.find(":") {
+        .Ok(pos) => t[(pos + 1)..t.len()].clone()
+        .Err(_) => t.clone()
+    }
+    let lo = ascii_lower_lp(base)
+    if lo == "assets" || lo == "totalassets" { "Assets" }
+    else if lo == "assetscurrent" || lo == "currentassets" { "AssetsCurrent" }
+    else if lo == "assetsnoncurrent" || lo == "noncurrentassets" { "AssetsNoncurrent" }
+    else if lo == "cashandcashequivalentsatcarryingvalue" || lo == "cashandcashequivalents" || lo == "cash" { "CashAndCashEquivalents" }
+    else if lo == "liabilities" || lo == "totalliabilities" { "Liabilities" }
+    else if lo == "liabilitiescurrent" || lo == "currentliabilities" { "LiabilitiesCurrent" }
+    else if lo == "liabilitiesnoncurrent" || lo == "noncurrentliabilities" { "LiabilitiesNoncurrent" }
+    else if lo == "stockholdersequity" || lo == "stockholdersequityincludingportionattributabletononcontrollinginterest" || lo == "totalequity" || lo == "equity" { "StockholdersEquity" }
+    else if lo == "liabilitiesandstockholdersequity" { "LiabilitiesAndStockholdersEquity" }
+    else if lo == "revenues" || lo == "revenuefromcontractwithcustomerexcludingassessedtax" || lo == "salesrevenuenet" || lo == "totalrevenue" || lo == "revenue" { "Revenues" }
+    else if lo == "costofrevenue" || lo == "costofgoodsandservicessold" || lo == "costofsales" { "CostOfRevenue" }
+    else if lo == "grossprofit" { "GrossProfit" }
+    else if lo == "operatingexpenses" || lo == "costsandexpenses" { "OperatingExpenses" }
+    else if lo == "operatingincomeloss" || lo == "operatingincome" { "OperatingIncomeLoss" }
+    else if lo == "incomelossfromcontinuingoperationsbeforeincometaxesextraordinaryitemsnoncontrollinginterest" || lo == "incomebeforetaxes" || lo == "pretaxincome" { "IncomeBeforeTaxes" }
+    else if lo == "incometaxexpensebenefit" || lo == "incometaxes" { "IncomeTaxExpenseBenefit" }
+    else if lo == "netincomeloss" || lo == "netincome" || lo == "profitloss" { "NetIncomeLoss" }
+    else if lo == "netcashprovidedbyusedinoperatingactivities" || lo == "operatingcashflow" { "OperatingCashFlow" }
+    else if lo == "netcashprovidedbyusedininvestingactivities" || lo == "investingcashflow" { "InvestingCashFlow" }
+    else if lo == "netcashprovidedbyusedinfinancingactivities" || lo == "financingcashflow" { "FinancingCashFlow" }
+    else if lo == "effectofexchangerateoncashcashequivalentsrestrictedcashandrestrictedcashequivalents" || lo == "fxeffectoncash" { "FxEffectOnCash" }
+    else if lo == "cashcashequivalentsrestrictedcashandrestrictedcashequivalentsperiodincreasedecreaseincludingexchangerateeffect" || lo == "netchangeincash" { "NetChangeInCash" }
+    else if lo == "beginningcash" || lo == "cashbeginning" { "BeginningCash" }
+    else if lo == "endingcash" || lo == "cashending" || lo == "cashcashequivalentsrestrictedcashandrestrictedcashequivalents" { "EndingCash" }
+    else if lo == "earningspersharebasic" || lo == "basiceps" { "EarningsPerShareBasic" }
+    else if lo == "earningspersharediluted" || lo == "dilutedeps" { "EarningsPerShareDiluted" }
+    else if lo == "weightedaveragenumberofsharesoutstandingbasic" || lo == "basicshares" { "WeightedAverageSharesBasic" }
+    else if lo == "weightedaveragenumberofdilutedsharesoutstanding" || lo == "dilutedshares" { "WeightedAverageSharesDiluted" }
+    else if lo == "entityregistrantname" { "EntityRegistrantName" }
+    else if lo == "entitycentralindexkey" { "EntityCentralIndexKey" }
+    else if lo == "documenttype" { "DocumentType" }
+    else if lo == "documentfiscalperiodfocus" || lo == "documentperiodenddate" { "DocumentPeriodEndDate" }
+    else { base }
+}
+
+fn pow10_i64(exp: i64) -> i64 {
+    let r: i64 = 1
+    let e = if exp < 0 { 0i64 } else if exp > 12 { 12i64 } else { exp }
+    for _ in 0..e.to_u64() {
+        r = r * 10i64
+    }
+    r
+}
+
+/// Parse a decimal financial string (commas, optional `$`, accounting parentheses `(123.45)`,
+/// leading `-`, and XBRL `scale` exponent like `scale=6` for millions) into exact signed integer cents (`i64`).
+/// For shares or non-currency units, still stores `value * 100` (hundredths) so arithmetic stays uniform and exact.
+pub fn parse_scaled_cents(raw: str, scale: i64, force_neg: bool) -> Option<i64> {
+    let s = raw.trim().replace(",", "").replace("$", "").replace(" ", "")
+    if s.is_empty() || s == "-" || s == "—" { return .None }
+    let neg = force_neg
+    if s.starts_with("(") && s.ends_with(")") && s.len() >= 2 {
+        neg = !neg
+        s = s[1..(s.len() - 1)].clone()
+    } else if s.starts_with("-") {
+        neg = !neg
+        s = s[1..s.len()].clone()
+    } else if s.starts_with("+") {
+        s = s[1..s.len()].clone()
+    }
+    if s.is_empty() { return .None }
+
+    let int_part = ""
+    let frac_part = ""
+    match try s.find(".") {
+        .Ok(dot) => {
+            int_part = s[0..dot].clone()
+            frac_part = s[(dot + 1)..s.len()].clone()
+        }
+        .Err(_) => {
+            int_part = s.clone()
+        }
+    }
+    // Validate digits
+    for i in 0..int_part.len() {
+        let b = int_part.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    for i in 0..frac_part.len() {
+        let b = frac_part.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+
+    // Total decimal shift to reach cents = scale + 2.
+    let shift = scale + 2i64
+    let combined = int_part.clone()
+    combined.push(frac_part)
+    let frac_len = frac_part.len().to_i64()
+
+    // Effective digits to keep or pad: we want `combined * 10^(shift - frac_len)`
+    let delta = shift - frac_len
+    let val: i64 = 0
+    if delta >= 0 {
+        let base_num = if combined.is_empty() { 0i64 } else {
+            let p: Option<i64> = try std.num.parse_i64(combined)
+            match p {
+                .Some(v) => v
+                .None => return .None
+            }
+        }
+        val = base_num * pow10_i64(delta)
+    } else {
+        let drop = (-delta).to_u64()
+        if drop >= combined.len() {
+            val = 0i64
+        } else {
+            let keep = combined[0..(combined.len() - drop)].clone()
+            let p: Option<i64> = try std.num.parse_i64(keep)
+            match p {
+                .Some(v) => val = v
+                .None => return .None
+            }
+        }
+    }
+    .Some(if neg { -val } else { val })
+}
+
+pub fn format_usd_exact(cents: i64) -> str {
+    let neg = cents < 0
+    let abs_c = if neg { (-cents).to_u64() } else { cents.to_u64() }
+    let dollars = abs_c / 100u64
+    let rem = abs_c % 100u64
+    let dstr = std.text.show(dollars)
+    let out = std.bytes.Bytes.new()
+    if neg { out.push_byte(45u8) }
+    out.push_byte(36u8)
+    let len = dstr.len()
+    for i in 0..len {
+        if i > 0 && ((len - i) % 3u64) == 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(dstr.byte(i))
+    }
+    if rem != 0 {
+        out.push_byte(46u8)
+        if rem < 10 { out.push_byte(48u8) }
+        out.push_u64(rem)
+    }
+    out.to_str() catch { std.Malformed { .. } => "$0" }
+}
+
+fn extract_attr(tag_head: str, attr_name: str) -> str {
+    let needle_dq = "${attr_name}=\""
+    match try tag_head.find(needle_dq) {
+        .Ok(pos) => {
+            let start = pos + needle_dq.len()
+            match try tag_head.find_from("\"", start) {
+                .Ok(end) => return tag_head[start..end].clone()
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    let needle_sq = "${attr_name}='"
+    match try tag_head.find(needle_sq) {
+        .Ok(pos) => {
+            let start = pos + needle_sq.len()
+            match try tag_head.find_from("'", start) {
+                .Ok(end) => return tag_head[start..end].clone()
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    ""
+}
+
+fn strip_inner_tags(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let in_tag = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 60u8 { in_tag = true }
+        else if b == 62u8 { in_tag = false }
+        else if !in_tag { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+fn parse_ixbrl_or_xml(text: str) -> ParsedFiling {
+    let is_ixbrl = text.contains("ix:nonFraction") || text.contains("ix:nonNumeric")
+    let fmt = if is_ixbrl { "iXBRL" } else { "XBRL-XML" }
+    let entity = ""
+    let cik = ""
+    let form = "10-K"
+    let period = ""
+    let facts: Vec<FilingFact> = []
+    let errs: Vec<str> = []
+
+    let pos: u64 = 0
+    let n = text.len()
+    let line_num: u64 = 1
+
+    while pos < n {
+        match try text.find_from("<", pos) {
+            .Err(_) => break
+            .Ok(lt) => {
+                // Count newlines between pos and lt
+                for k in pos..lt {
+                    if text.byte(k) == 10u8 { line_num += 1 }
+                }
+                match try text.find_from(">", lt) {
+                    .Err(_) => break
+                    .Ok(gt) => {
+                        let open_tag = text[(lt + 1)..gt].clone()
+                        pos = gt + 1
+                        if open_tag.starts_with("/") || open_tag.starts_with("!") || open_tag.starts_with("?") || open_tag.ends_with("/") {
+                            continue
+                        }
+                        // Extract tag name (up to space or end)
+                        let sp = match try open_tag.find(" ") {
+                            .Ok(p) => p
+                            .Err(_) => open_tag.len()
+                        }
+                        let tag_name = open_tag[0..sp].clone()
+                        let is_ix_num = tag_name == "ix:nonFraction"
+                        let is_ix_txt = tag_name == "ix:nonNumeric"
+                        let is_gaap = tag_name.starts_with("us-gaap:") || tag_name.starts_with("dei:")
+                        if !is_ix_num && !is_ix_txt && !is_gaap {
+                            continue
+                        }
+                        let close_needle = "</${tag_name}>"
+                        match try text.find_from(close_needle, pos) {
+                            .Err(_) => {
+                                errs.push("Line ${line_num}: unclosed tag <${tag_name}>")
+                                continue
+                            }
+                            .Ok(end_pos) => {
+                                let inner = strip_inner_tags(text[pos..end_pos].clone()).trim()
+                                pos = end_pos + close_needle.len()
+
+                                let concept = if is_ix_num || is_ix_txt {
+                                    extract_attr(open_tag, "name")
+                                } else {
+                                    tag_name.clone()
+                                }
+                                let canon = canonicalize_tag(concept)
+                                let ctx = extract_attr(open_tag, "contextRef")
+                                let unit = extract_attr(open_tag, "unitRef")
+                                let stmt = extract_attr(open_tag, "statement")
+                                if unit.is_empty() { unit = "USD" }
+
+                                if canon == "EntityRegistrantName" { entity = inner.clone(); continue }
+                                if canon == "EntityCentralIndexKey" { cik = inner.clone(); continue }
+                                if canon == "DocumentType" { form = inner.clone(); continue }
+                                if canon == "DocumentPeriodEndDate" { period = inner.clone(); continue }
+                                if is_ix_txt { continue }
+
+                                let scale_str = extract_attr(open_tag, "scale")
+                                let scale: i64 = if !scale_str.is_empty() {
+                                    let p: Option<i64> = try std.num.parse_i64(scale_str)
+                                    p ?? 0i64
+                                } else {
+                                    0i64
+                                }
+                                let sign_attr = extract_attr(open_tag, "sign")
+                                let force_neg = sign_attr == "-"
+                                match parse_scaled_cents(inner, scale, force_neg) {
+                                    .Some(cents) => {
+                                        if period.is_empty() && !ctx.is_empty() { period = ctx.clone() }
+                                        facts.push(FilingFact {
+                                            tag: concept
+                                            canonical: canon
+                                            raw_value: inner
+                                            cents
+                                            scale
+                                            unit
+                                            period: ctx
+                                            statement: stmt
+                                            line: line_num
+                                        })
+                                    }
+                                    .None => {
+                                        errs.push("Line ${line_num}: non-numeric value '${inner}' in ${concept}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ParsedFiling {
+        format: fmt
+        entity: if entity.is_empty() { "Unnamed Registrant" } else { entity }
+        cik
+        form
+        period: if period.is_empty() { "FY" } else { period }
+        facts
+        parse_errors: errs
+    }
+}
+
+fn parse_json_filing(text: str) -> ParsedFiling {
+    let errs: Vec<str> = []
+    let facts: Vec<FilingFact> = []
+    match try std.json.decode<RawJsonFiling>(text) {
+        .Err(bad) => {
+            errs.push("JSON parse error: ${bad.format()}")
+            ParsedFiling {
+                format: "JSON"
+                entity: "Invalid JSON"
+                cik: ""
+                form: ""
+                period: ""
+                facts
+                parse_errors: errs
+            }
+        }
+        .Ok(raw) => {
+            for i in 0..raw.facts.len() {
+                let f = raw.facts[i]
+                let canon = canonicalize_tag(f.tag)
+                match parse_scaled_cents(f.value, 0i64, false) {
+                    .Some(cents) => {
+                        facts.push(FilingFact {
+                            tag: f.tag.clone()
+                            canonical: canon
+                            raw_value: f.value.clone()
+                            cents
+                            scale: 0
+                            unit: if f.unit.is_empty() { "USD" } else { f.unit.clone() }
+                            period: if f.period.is_empty() { raw.period.clone() } else { f.period.clone() }
+                            statement: f.statement.clone()
+                            line: i + 1u64
+                        })
+                    }
+                    .None => {
+                        errs.push("Fact #${i + 1} (${f.tag}): invalid numeric value '${f.value}'")
+                    }
+                }
+            }
+            ParsedFiling {
+                format: "SEC-JSON"
+                entity: if raw.entity.is_empty() { "Unnamed Registrant" } else { raw.entity }
+                cik: raw.cik
+                form: if raw.form.is_empty() { "10-K" } else { raw.form }
+                period: if raw.period.is_empty() { "FY" } else { raw.period }
+                facts
+                parse_errors: errs
+            }
+        }
+    }
+}
+
+fn parse_csv_filing(text: str) -> ParsedFiling {
+    let lines = text.lines()
+    let facts: Vec<FilingFact> = []
+    let errs: Vec<str> = []
+    let entity = "CSV Statement"
+    let period = "FY"
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("#") { continue }
+        let lo = ascii_lower_lp(ln)
+        if i == 0 && (lo.starts_with("tag,") || lo.starts_with("concept,")) { continue }
+        let cols = ln.split(",")
+        if cols.len() < 2 {
+            errs.push("CSV line ${i + 1}: expected tag,value[,unit[,period[,statement]]]")
+            continue
+        }
+        let tag = cols[0].trim()
+        let val = cols[1].trim()
+        let unit = if cols.len() >= 3 && !cols[2].trim().is_empty() { cols[2].trim() } else { "USD" }
+        let per = if cols.len() >= 4 && !cols[3].trim().is_empty() { cols[3].trim() } else { period.clone() }
+        let stmt = if cols.len() >= 5 { cols[4].trim() } else { "" }
+        let canon = canonicalize_tag(tag)
+        if canon == "EntityRegistrantName" { entity = val; continue }
+        match parse_scaled_cents(val, 0i64, false) {
+            .Some(cents) => {
+                facts.push(FilingFact {
+                    tag
+                    canonical: canon
+                    raw_value: val
+                    cents
+                    scale: 0
+                    unit
+                    period: per
+                    statement: stmt
+                    line: i + 1u64
+                })
+            }
+            .None => errs.push("CSV line ${i + 1} (${tag}): invalid numeric value '${val}'")
+        }
+    }
+    ParsedFiling {
+        format: "CSV"
+        entity
+        cik: ""
+        form: "10-K"
+        period
+        facts
+        parse_errors: errs
+    }
+}
+
+/// Auto-detect and parse an SEC iXBRL HTML, XBRL XML, Filing JSON, or CSV statement.
+pub fn parse_filing(raw: str) -> ParsedFiling {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") {
+        parse_json_filing(trimmed)
+    } else if trimmed.contains("<ix:") || trimmed.contains("<us-gaap:") || trimmed.contains("<dei:") || trimmed.starts_with("<") {
+        parse_ixbrl_or_xml(trimmed)
+    } else {
+        parse_csv_filing(trimmed)
+    }
+}

@@ -1,0 +1,240 @@
+namespace docket
+
+@derive(Copy, Eq, Show)
+pub enum DocFormat {
+    Text,
+    Markdown,
+    Pdf,
+    Docx,
+    Email,
+    Unsupported,
+}
+
+pub fn format_label(fmt: DocFormat) -> str {
+    match fmt {
+        .Text => "TXT"
+        .Markdown => "MD"
+        .Pdf => "PDF"
+        .Docx => "DOCX"
+        .Email => "EML"
+        .Unsupported => "UNSUP"
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn classify_name(name: str) -> DocFormat {
+    let lo = ascii_lower(name)
+    if lo.ends_with(".txt") || lo.ends_with(".csv") || lo.ends_with(".log") {
+        .Text
+    } else if lo.ends_with(".md") || lo.ends_with(".markdown") {
+        .Markdown
+    } else if lo.ends_with(".pdf") {
+        .Pdf
+    } else if lo.ends_with(".docx") {
+        .Docx
+    } else if lo.ends_with(".eml") || lo.ends_with(".mbox") {
+        .Email
+    } else {
+        .Unsupported
+    }
+}
+
+pub fn is_bundle_dir_name(name: str) -> bool {
+    let lo = ascii_lower(name)
+    lo.ends_with(".pages") || lo.ends_with(".numbers") || lo.ends_with(".key") || lo.ends_with(".app")
+}
+
+/// Deterministic 64-bit FNV-1a content fingerprint for exact duplicate detection.
+@overflow(wrap)
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..data.len() {
+        h = h ^ data[i].to_u64()
+        h = h * 1099511628211u64
+    }
+    h
+}
+
+pub fn hex_u64(v: u64) -> str {
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 15u64
+        out.push_byte(hex_digits.byte(nib))
+    }
+    out.to_str() catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+/// Lossy UTF-8 / Windows-1252 safe text decoder for plain text and email files.
+pub fn decode_text_lossy(data: [u8]) -> str {
+    let strict = try std.text.from_utf8_slice(data)
+    if strict is .Ok(s) { return s }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let b = data[i]
+        if b == 9u8 || b == 10u8 || b == 13u8 || (b >= 32u8 && b <= 126u8) {
+            out.push_byte(b)
+        } else if b == 0u8 {
+            // drop NUL bytes
+        } else {
+            out.push_byte(32u8)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "(unreadable binary bytes)" }
+}
+
+pub struct ExtractResult {
+    pub ok: bool
+    pub text: str
+    pub pages: u64
+    pub note: str
+}
+
+/// Extract text from a DOCX buffer in pure Blood (`pkg/zip` + `pkg/xml`, zero FFI).
+pub fn extract_docx(data: [u8]) -> ExtractResult {
+    let opts = zip.Options.default()
+    let archive_res = try zip.Archive.from_bytes_with(data, opts)
+    let archive = match archive_res {
+        .Ok(a) => a
+        .Err(_) => return ExtractResult { ok: false, text: "", pages: 0, note: "invalid docx zip container" }
+    }
+    let xml_res = try archive.bytes("word/document.xml", opts)
+    let xml_bytes = match xml_res {
+        .Ok(b) => b
+        .Err(_) => return ExtractResult { ok: false, text: "", pages: 0, note: "missing word/document.xml" }
+    }
+    let s = xml.Scanner.new()
+    s.push(xml_bytes.view_of())
+    s.finish()
+    let out = std.bytes.Bytes.with_capacity(xml_bytes.len())
+    let in_text = false
+    let page_breaks: u64 = 1
+    loop {
+        let step_res = try s.next()
+        match step_res {
+            .Ok(.Token { token }) => {
+                let buf = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "t") {
+                            in_text = true
+                        }
+                    }
+                    .EndTag => {
+                        if token.named(buf, "t") {
+                            in_text = false
+                        } else if token.named(buf, "p") {
+                            out.push_byte(10u8)
+                        }
+                    }
+                    .EmptyTag => {
+                        if token.named(buf, "tab") {
+                            out.push_byte(9u8)
+                        } else if token.named(buf, "br") {
+                            out.push_byte(10u8)
+                            if token.attr(buf, "type") is .Some(a) {
+                                if a.value(buf) == "page" {
+                                    page_breaks += 1
+                                }
+                            }
+                        }
+                    }
+                    .Text => {
+                        if in_text {
+                            let raw = token.content(buf)
+                            let decoded = xml.decode(raw)
+                            out.push_str(decoded)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Ok(.NeedMore) | .Ok(.Eof) => break
+            .Err(_) => return ExtractResult { ok: false, text: "", pages: 0, note: "malformed word/document.xml" }
+        }
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => "(docx text decode error)" }
+    ExtractResult { ok: true, text: text.trim(), pages: page_breaks, note: "docx extracted" }
+}
+
+/// Scan raw PDF bytes for `/Subtype /Image` or `/Image` XObject markers (scanned-PDF heuristic).
+pub fn pdf_has_image_marker(data: [u8]) -> bool {
+    let raw = decode_text_lossy(data)
+    raw.contains("/Subtype /Image") || raw.contains("/Subtype/Image") || raw.contains("/DCTDecode") || raw.contains("/CCITTFaxDecode") || raw.contains("/JBIG2Decode")
+}
+
+/// Extract text and page count from a PDF buffer in pure Blood (`pkg/pdf`, zero FFI).
+pub fn extract_pdf(data: [u8]) -> ExtractResult {
+    let has_img = pdf_has_image_marker(data)
+    let doc_res = try pdf.parse_doc(data)
+    let doc = match doc_res {
+        .Ok(d) => d
+        .Err(_) => return ExtractResult { ok: false, text: "", pages: 0, note: "invalid pdf structure" }
+    }
+    let pages_res = try pdf.collect_pages(data, mut doc)
+    let pages = match pages_res {
+        .Ok(p) => p
+        .Err(_) => return ExtractResult { ok: false, text: "", pages: 0, note: "failed to traverse pdf page tree" }
+    }
+    let page_count = if pages.len() == 0 { 1u64 } else { pages.len() }
+    let text_buf = std.bytes.Bytes.new()
+    let ext_res = try pdf.extract_all_text(data, mut doc, pages.view_of(), mut text_buf)
+    match ext_res {
+        .Ok(_) => {
+            let text = decode_text_lossy(text_buf.view_of()).trim()
+            if text.len() < 20 && has_img {
+                ExtractResult { ok: false, text: move text, pages: page_count, note: "scanned image-only PDF detected (OCR needed)" }
+            } else if text.is_empty() {
+                ExtractResult { ok: false, text: "", pages: page_count, note: "PDF has no searchable text layer (OCR needed)" }
+            } else {
+                ExtractResult { ok: true, text: move text, pages: page_count, note: "pdf text extracted" }
+            }
+        }
+        .Err(_) => {
+            // Fall back to Docket's pure-Blood rich PDF extractor (embedded TrueType/Type1,
+            // MacRoman/WinAnsi encodings, and /ToUnicode CMap tables).
+            let rich = extract_pdf_rich(data, mut doc, pages.view_of())
+            if !rich.is_empty() {
+                ExtractResult { ok: true, text: move rich, pages: page_count, note: "pdf rich/cmap extracted" }
+            } else {
+                let partial = decode_text_lossy(text_buf.view_of()).trim()
+                if !partial.is_empty() {
+                    ExtractResult { ok: true, text: move partial, pages: page_count, note: "pdf partial text extracted" }
+                } else if has_img {
+                    ExtractResult { ok: false, text: "", pages: page_count, note: "scanned image-only PDF detected (OCR needed)" }
+                } else {
+                    ExtractResult { ok: false, text: "", pages: page_count, note: "pdf image-only or unsupported filter (OCR needed)" }
+                }
+            }
+        }
+    }
+}
+
+/// Dispatch extraction by classified format. Pure function (`caps: []`).
+pub fn extract_bytes(fmt: DocFormat, data: [u8]) -> ExtractResult {
+    match fmt {
+        .Text | .Markdown => {
+            let text = decode_text_lossy(data)
+            let lines = text.lines().len()
+            let pages = if lines == 0 { 1u64 } else { (lines + 49u64) / 50u64 }
+            ExtractResult { ok: true, text: move text, pages, note: "ok" }
+        }
+        .Email => extract_email_bytes(data)
+        .Docx => extract_docx(data)
+        .Pdf => extract_pdf(data)
+        .Unsupported => ExtractResult { ok: false, text: "", pages: 0, note: "unsupported format" }
+    }
+}

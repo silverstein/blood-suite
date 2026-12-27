@@ -1,0 +1,331 @@
+namespace docket
+
+/// Concordance standard delimiters (UTF-8 thorn U+00FE and DC4 0x14).
+pub const DAT_QUOTE: str = "þ"
+pub const DAT_DELIM: str = "\x14"
+
+pub fn pad_bates(prefix: str, num: u64) -> str {
+    let digits = std.text.show(num)
+    let out = prefix.clone()
+    let zeros = if digits.len() < 6 { 6u64 - digits.len() } else { 0u64 }
+    for _ in 0..zeros {
+        out.push("0")
+    }
+    out.push(digits)
+    out
+}
+
+pub fn parse_bates_num(bates: str) -> Option<(str, u64)> {
+    let s = bates.trim()
+    if s.is_empty() { return .None }
+    let idx = s.len()
+    while idx > 0 {
+        let b = s.byte(idx - 1)
+        if b >= 48u8 && b <= 57u8 {
+            idx -= 1
+        } else {
+            break
+        }
+    }
+    if idx == s.len() { return .None }
+    let prefix = s[0..idx].clone()
+    let num_str = s[idx..s.len()]
+    let n: Option<u64> = try std.num.parse_u64(num_str)
+    match n {
+        .Some(v) => .Some((prefix, v))
+        .None => .None
+    }
+}
+
+pub fn is_producible(tag: ReviewTag) -> bool {
+    match tag {
+        .Responsive | .Redacted => true
+        .Unreviewed | .Privileged | .Withheld => false
+    }
+}
+
+pub fn is_privilege_logged(tag: ReviewTag) -> bool {
+    match tag {
+        .Privileged | .Withheld => true
+        _ => false
+    }
+}
+
+pub struct ProductionBundle {
+    pub produced_docs: u64
+    pub produced_pages: u64
+    pub privileged_logged: u64
+    pub skipped_unreviewed: u64
+    pub first_bates: str
+    pub last_bates: str
+    pub next_bates: u64
+    pub dat_text: str
+    pub opt_text: str
+    pub priv_log_csv: str
+}
+
+fn dat_row(cols: [str]) -> str {
+    let out = ""
+    for i in 0..cols.len() {
+        if i > 0 { out.push(DAT_DELIM) }
+        out.push(DAT_QUOTE)
+        out.push(cols[i].replace("\n", " ").replace("\r", " "))
+        out.push(DAT_QUOTE)
+    }
+    out
+}
+
+fn csv_escape(s: str) -> str {
+    let clean = s.replace("\n", " ").replace("\r", " ")
+    if clean.contains(",") || clean.contains("\"") {
+        let q = "\""
+        q.push(clean.replace("\"", "\"\""))
+        q.push("\"")
+        q
+    } else {
+        clean
+    }
+}
+
+/// Export a verified Relativity production bundle (`.DAT`, `.OPT`, and Privilege Log `.CSV`).
+/// Enforces the privilege firewall: `Privileged` and `Withheld` docs are strictly excluded
+/// from `.DAT`/`.OPT` and routed to `priv_log_csv`.
+pub fn export_production(
+    vault: Vault,
+    prefix: str,
+    start_bates: u64,
+    volume: str,
+) -> ProductionBundle {
+    let dat_lines: Vec<str> = [
+        dat_row(["BEGBATES", "ENDBATES", "PGCOUNT", "FILENAME", "FORMAT", "TAG", "HASH", "DUP_OF"])
+    ]
+    let opt_lines: Vec<str> = []
+    let priv_lines: Vec<str> = [
+        "DOC_ID,FILENAME,FORMAT,STATUS,PRIVILEGE_BASIS,HASH"
+    ]
+
+    let cursor = start_bates
+    let produced_docs: u64 = 0
+    let produced_pages: u64 = 0
+    let privileged_logged: u64 = 0
+    let skipped_unreviewed: u64 = 0
+    let first_bates = ""
+    let last_bates = ""
+
+    for i in 0..vault.docs.len() {
+        let d = vault.docs[i]
+        if is_producible(d.tag) {
+            let pages = if d.pages == 0 { 1u64 } else { d.pages }
+            let beg = pad_bates(prefix, cursor)
+            let end = pad_bates(prefix, cursor + pages - 1u64)
+            if produced_docs == 0 { first_bates = beg.clone() }
+            last_bates = end.clone()
+            let dup_str = match d.dup_of {
+                .Some(orig) => "DOC-${orig}"
+                .None => ""
+            }
+            dat_lines.push(dat_row([
+                beg.clone(),
+                end.clone(),
+                std.text.show(pages),
+                d.name.clone(),
+                format_label(d.format),
+                tag_label(d.tag),
+                d.hash_hex.clone(),
+                dup_str,
+            ]))
+            for p in 0..pages {
+                let page_bates = pad_bates(prefix, cursor + p)
+                let doc_break = if p == 0 { "Y" } else { "" }
+                let pg_col = if p == 0 { std.text.show(pages) } else { "" }
+                let img_path = "IMAGES\\001\\${page_bates}.tif"
+                opt_lines.push("${page_bates},${volume},${img_path},${doc_break},,,${pg_col}")
+            }
+            cursor += pages
+            produced_docs += 1
+            produced_pages += pages
+        } else if is_privilege_logged(d.tag) {
+            privileged_logged += 1
+            let reason = if d.priv_reason.is_empty() { "Attorney-Client / Work Product" } else { d.priv_reason.clone() }
+            priv_lines.push(
+                "${d.id},${csv_escape(d.name)},${format_label(d.format)},${tag_label(d.tag)},${csv_escape(reason)},${d.hash_hex}"
+            )
+        } else {
+            skipped_unreviewed += 1
+        }
+    }
+
+    ProductionBundle {
+        produced_docs
+        produced_pages
+        privileged_logged
+        skipped_unreviewed
+        first_bates
+        last_bates
+        next_bates: cursor
+        dat_text: std.text.join(dat_lines, "\n")
+        opt_text: std.text.join(opt_lines, "\n")
+        priv_log_csv: std.text.join(priv_lines, "\n")
+    }
+}
+
+pub struct LoadFileValidation {
+    pub ok: bool
+    pub dat_docs: u64
+    pub opt_pages: u64
+    pub opt_doc_breaks: u64
+    pub errors: Vec<str>
+}
+
+fn unquote_dat_cell(cell: str, quote: str) -> Option<str> {
+    let s = cell.trim()
+    if quote.is_empty() { return .Some(s) }
+    if s.starts_with(quote) && s.ends_with(quote) && s.len() >= quote.len() * 2u64 {
+        let inner = s[quote.len()..(s.len() - quote.len())].clone()
+        .Some(inner)
+    } else {
+        .None
+    }
+}
+
+/// Validate a Relativity Concordance `.DAT` + Opticon `.OPT` pair for structural errors,
+/// duplicate Bates numbers, Bates range gaps/overlaps, and `.DAT` <-> `.OPT` desynchronization.
+pub fn validate_loadfiles(dat_text: str, opt_text: str) -> LoadFileValidation {
+    let errors: Vec<str> = []
+    let dat_lines = dat_text.lines()
+    let opt_lines = opt_text.lines()
+
+    let dat_docs: u64 = 0
+    let dat_expected_pages: u64 = 0
+    let seen_bates = Set.new<str>()
+    let dat_ranges: Vec<(str, u64, u64)> = []
+
+    // Detect delimiter: Concordance DC4 (\x14) or pipe/comma fallback.
+    let delim = if dat_text.contains(DAT_DELIM) { DAT_DELIM } else if dat_text.contains("|") { "|" } else { "," }
+    let quote = if dat_text.contains(DAT_QUOTE) { DAT_QUOTE } else { "" }
+
+    let beg_col: Option<u64> = .None
+    let end_col: Option<u64> = .None
+    let header_cols: u64 = 0
+
+    for line_idx in 0..dat_lines.len() {
+        let raw_line = dat_lines[line_idx].trim()
+        if raw_line.is_empty() { continue }
+        let parts = raw_line.split(delim)
+        if line_idx == 0 {
+            header_cols = parts.len()
+            for c in 0..parts.len() {
+                if unquote_dat_cell(parts[c], quote) is .Some(name) {
+                    let up = ascii_lower(name)
+                    if up == "begbates" || up == "begdoc" || up == "bates_begin" {
+                        beg_col = .Some(c)
+                    } else if up == "endbates" || up == "enddoc" || up == "bates_end" {
+                        end_col = .Some(c)
+                    }
+                } else {
+                    errors.push("DAT line 1 col ${c + 1}: malformed text qualifier")
+                }
+            }
+            if beg_col is .None { errors.push("DAT header missing BEGBATES/BEGDOC column") }
+            if end_col is .None { errors.push("DAT header missing ENDBATES/ENDDOC column") }
+            continue
+        }
+
+        if parts.len() != header_cols {
+            errors.push("DAT line ${line_idx + 1}: expected ${header_cols} columns, found ${parts.len()}")
+            continue
+        }
+        dat_docs += 1
+        if beg_col is .Some(bc) && end_col is .Some(ec) {
+            let beg_val = unquote_dat_cell(parts[bc], quote)
+            let end_val = unquote_dat_cell(parts[ec], quote)
+            if beg_val is .Some(beg) && end_val is .Some(end) {
+                if parse_bates_num(beg) is .Some((bp, bn)) && parse_bates_num(end) is .Some((ep, en)) {
+                    if bp != ep {
+                        errors.push("DAT line ${line_idx + 1}: prefix mismatch '${beg}' vs '${end}'")
+                    } else if en < bn {
+                        errors.push("DAT line ${line_idx + 1}: ENDBATES '${end}' precedes BEGBATES '${beg}'")
+                    } else {
+                        let span = en - bn + 1u64
+                        dat_expected_pages += span
+                        dat_ranges.push((bp.clone(), bn, en))
+                        for num in bn..=en {
+                            let id = pad_bates(bp, num)
+                            if !seen_bates.insert(id.clone()) {
+                                errors.push("DAT line ${line_idx + 1}: duplicate Bates number ${id}")
+                            }
+                        }
+                    }
+                } else {
+                    errors.push("DAT line ${line_idx + 1}: unparseable Bates range '${beg}'.. '${end}'")
+                }
+            } else {
+                errors.push("DAT line ${line_idx + 1}: unclosed quote in Bates column")
+            }
+        }
+    }
+
+    // Check monotonicity / gaps between consecutive DAT ranges with matching prefix.
+    if dat_ranges.len() > 1 {
+        for i in 1..dat_ranges.len() {
+            let (p_prev, _, e_prev) = dat_ranges[i - 1]
+            let (p_cur, b_cur, _) = dat_ranges[i]
+            if p_prev == p_cur && b_cur != e_prev + 1u64 {
+                if b_cur > e_prev + 1u64 {
+                    errors.push("DAT Bates gap between ${pad_bates(p_prev, e_prev)} and ${pad_bates(p_cur, b_cur)}")
+                } else {
+                    errors.push("DAT Bates overlap/out-of-order at ${pad_bates(p_cur, b_cur)}")
+                }
+            }
+        }
+    }
+
+    // Validate Opticon OPT lines and cross-check against DAT.
+    let opt_pages: u64 = 0
+    let opt_doc_breaks: u64 = 0
+    let opt_seen = Set.new<str>()
+    for i in 0..opt_lines.len() {
+        let raw = opt_lines[i].trim()
+        if raw.is_empty() { continue }
+        let cols = raw.split(",")
+        if cols.len() < 4 {
+            errors.push("OPT line ${i + 1}: expected at least 4 comma-separated fields")
+            continue
+        }
+        let bates = cols[0].trim()
+        let img = cols[2].trim()
+        let brk = cols[3].trim()
+        if bates.is_empty() {
+            errors.push("OPT line ${i + 1}: empty Bates ID")
+        } else {
+            if !opt_seen.insert(bates.clone()) {
+                errors.push("OPT line ${i + 1}: duplicate Bates page ${bates}")
+            }
+            if !seen_bates.contains(bates) {
+                errors.push("OPT line ${i + 1}: orphan page ${bates} not covered by any DAT row")
+            }
+        }
+        if img.is_empty() {
+            errors.push("OPT line ${i + 1}: missing image path for ${bates}")
+        }
+        if brk == "Y" || brk == "y" {
+            opt_doc_breaks += 1
+        }
+        opt_pages += 1
+    }
+
+    if dat_docs != opt_doc_breaks {
+        errors.push("DAT/OPT desync: DAT has ${dat_docs} documents but OPT has ${opt_doc_breaks} document breaks ('Y')")
+    }
+    if dat_expected_pages != opt_pages {
+        errors.push("DAT/OPT page count mismatch: DAT ranges span ${dat_expected_pages} pages but OPT lists ${opt_pages} pages")
+    }
+
+    LoadFileValidation {
+        ok: errors.is_empty()
+        dat_docs
+        opt_pages
+        opt_doc_breaks
+        errors
+    }
+}

@@ -1,0 +1,232 @@
+namespace docket
+
+// Formal state-machine model of Docket's e-discovery production pipeline.
+// Backed by Blood's `pkg/verify`, this exhaustively explores every reachable sequence
+// of tagging, redaction, withholding, and rolling production exports across 3 documents
+// to prove four ironclad legal invariants:
+//   1. Privilege Firewall: no Privileged or Withheld document can ever be produced.
+//   2. Bates Monotonicity: produced Bates numbers strictly increase with zero overlaps/gaps.
+//   3. Load-File Bijection: total DAT page span equals exact OPT page record count.
+//   4. Clawback Safety: a produced document cannot silently flip to Privileged without clawback/re-export tracking.
+
+/// Per-document review state encoded as small integer for compact hashable model state:
+///   0 = Unreviewed
+///   1 = Responsive
+///   2 = Privileged
+///   3 = Redacted (de-privileged & safe to produce)
+///   4 = Withheld
+@derive(Copy, Eq, Hash)
+pub struct FirewallState {
+    pub tags: [u8; 3]
+    pub produced: [bool; 3]
+    pub leaked_priv: bool
+    pub bates_cursor: u64
+    pub dat_pages: u64
+    pub opt_pages: u64
+    pub bates_overlap: bool
+    pub rolling_exports: u8
+}
+
+@derive(Copy, Eq, Hash)
+pub enum FirewallAct {
+    MarkResponsive(u8),
+    MarkPrivileged(u8),
+    MarkRedacted(u8),
+    MarkWithheld(u8),
+    ExportProduction,
+}
+
+@derive(Copy, Eq)
+pub enum FirewallVariant {
+    Sound,
+    BugLeakPrivilegedOnRollingExport,
+    BugBatesOverlap,
+}
+
+@derive(Copy)
+pub struct FirewallSpec {
+    pub variant: FirewallVariant
+}
+
+// Fixed page counts per modeled document (1, 2, 3 pages) to verify multi-page Bates spans.
+const DOC_PAGES: [u64; 3] = [1u64, 2u64, 3u64]
+
+impl verify.Model<FirewallState, FirewallAct> for FirewallSpec {
+    fn init(_m: Self, mut out: Vec<FirewallState>) {
+        out.push(FirewallState {
+            tags: [0u8, 0u8, 0u8]
+            produced: [false, false, false]
+            leaked_priv: false
+            bates_cursor: 1u64
+            dat_pages: 0u64
+            opt_pages: 0u64
+            bates_overlap: false
+            rolling_exports: 0u8
+        })
+    }
+
+    fn actions(_m: Self, s: FirewallState, mut out: Vec<FirewallAct>) {
+        for i in 0..3u64 {
+            // Once produced, a doc's review status is frozen unless a formal clawback happens.
+            if !s.produced[i] {
+                let idx = i.to_u8()
+                if s.tags[i] != 1u8 { out.push(.MarkResponsive(idx)) }
+                if s.tags[i] != 2u8 { out.push(.MarkPrivileged(idx)) }
+                if s.tags[i] != 3u8 { out.push(.MarkRedacted(idx)) }
+                if s.tags[i] != 4u8 { out.push(.MarkWithheld(idx)) }
+            }
+        }
+        if s.rolling_exports < 2u8 {
+            out.push(.ExportProduction)
+        }
+    }
+
+    fn step(m: Self, s: FirewallState, a: FirewallAct) -> Option<FirewallState> {
+        let next = s
+        match a {
+            .MarkResponsive(i) => {
+                let idx = i.to_u64()
+                if next.produced[idx] { return .None }
+                next.tags[idx] = 1u8
+                .Some(next)
+            }
+            .MarkPrivileged(i) => {
+                let idx = i.to_u64()
+                if next.produced[idx] { return .None }
+                next.tags[idx] = 2u8
+                .Some(next)
+            }
+            .MarkRedacted(i) => {
+                let idx = i.to_u64()
+                if next.produced[idx] { return .None }
+                next.tags[idx] = 3u8
+                .Some(next)
+            }
+            .MarkWithheld(i) => {
+                let idx = i.to_u64()
+                if next.produced[idx] { return .None }
+                next.tags[idx] = 4u8
+                .Some(next)
+            }
+            .ExportProduction => {
+                if next.rolling_exports >= 2u8 { return .None }
+                next.rolling_exports += 1u8
+                for i in 0..3u64 {
+                    if next.produced[i] { continue }
+                    let tag = next.tags[i]
+                    let should_export = match m.variant {
+                        .Sound => tag == 1u8 || tag == 3u8
+                        .BugLeakPrivilegedOnRollingExport => {
+                            if next.rolling_exports == 2u8 {
+                                // Realistic bug: forgets to exclude tag==2 on second rolling export
+                                tag == 1u8 || tag == 2u8 || tag == 3u8
+                            } else {
+                                tag == 1u8 || tag == 3u8
+                            }
+                        }
+                        .BugBatesOverlap => tag == 1u8 || tag == 3u8
+                    }
+                    if should_export {
+                        if tag == 2u8 || tag == 4u8 {
+                            next.leaked_priv = true
+                        }
+                        let pages = DOC_PAGES[i]
+                        let start = next.bates_cursor
+                        if m.variant is .BugBatesOverlap && next.rolling_exports == 2u8 && start > 1u64 {
+                            // Realistic bug: off-by-one restart on rolling production overwrites last Bates number
+                            next.bates_overlap = true
+                        } else {
+                            next.bates_cursor = start + pages
+                        }
+                        next.dat_pages += pages
+                        next.opt_pages += pages
+                        next.produced[i] = true
+                    }
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: FirewallState, mut broken: Vec<verify.FailureId>) {
+        if s.leaked_priv {
+            broken.push(verify.FailureId.invariant("export", verify.FailureKind.Custom("privilege_leak")))
+        }
+        for i in 0..3u64 {
+            if s.produced[i] && (s.tags[i] == 2u8 || s.tags[i] == 4u8) {
+                broken.push(verify.FailureId.invariant("export", verify.FailureKind.Custom("produced_privileged_doc")))
+            }
+        }
+        if s.bates_overlap {
+            broken.push(verify.FailureId.invariant("export", verify.FailureKind.Custom("bates_overlap")))
+        }
+        if s.dat_pages != s.opt_pages {
+            broken.push(verify.FailureId.invariant("export", verify.FailureKind.Custom("dat_opt_desync")))
+        }
+        if s.bates_cursor != 1u64 + s.dat_pages {
+            broken.push(verify.FailureId.invariant("export", verify.FailureKind.Custom("bates_gap")))
+        }
+    }
+}
+
+impl verify.Named<FirewallAct> for FirewallSpec {
+    fn action_name(_m: Self, a: FirewallAct) -> str {
+        match a {
+            .MarkResponsive(_) => "mark_responsive"
+            .MarkPrivileged(_) => "mark_privileged"
+            .MarkRedacted(_) => "mark_redacted"
+            .MarkWithheld(_) => "mark_withheld"
+            .ExportProduction => "export_production"
+        }
+    }
+}
+
+pub struct FirewallProofSummary {
+    pub proved: bool
+    pub states: u64
+    pub edges: u64
+    pub depth: u64
+    pub mutants_caught: u64
+    pub summary: str
+}
+
+/// Run the live exhaustive formal model check + mutation gate and return exact proof stats.
+pub fn prove_firewall() -> FirewallProofSummary {
+    let sp = verify.spec<FirewallSpec, FirewallState, FirewallAct>(FirewallSpec { variant: .Sound })
+    let res = sp.try_explore(.{ name: "docket_firewall", deadlock: false })
+
+    // Verify mutation gate catches both injected legal disasters.
+    let mut1 = verify.spec<FirewallSpec, FirewallState, FirewallAct>(
+        FirewallSpec { variant: .BugLeakPrivilegedOnRollingExport }
+    ).try_explore(.{ name: "mutant_priv_leak", deadlock: false }).verdict
+    let mut2 = verify.spec<FirewallSpec, FirewallState, FirewallAct>(
+        FirewallSpec { variant: .BugBatesOverlap }
+    ).try_explore(.{ name: "mutant_bates_overlap", deadlock: false }).verdict
+
+    let caught: u64 = 0
+    if verify.breaks("priv_leak", mut1, .{}) is .Caught { .. } { caught += 1 }
+    if verify.breaks("bates_overlap", mut2, .{}) is .Caught { .. } { caught += 1 }
+
+    match res.verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            FirewallProofSummary {
+                proved: true
+                states
+                edges
+                depth: depth.to_u64()
+                mutants_caught: caught
+                summary: "PROVED (${states} states, ${edges} edges, depth ${depth}; ${caught}/2 leak mutants caught)"
+            }
+        }
+        _ => {
+            FirewallProofSummary {
+                proved: false
+                states: 0
+                edges: 0
+                depth: 0
+                mutants_caught: caught
+                summary: "NOT PROVED"
+            }
+        }
+    }
+}
