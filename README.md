@@ -1,5 +1,8 @@
 # Blood Suite
 
+[![Blood Suite CI](https://github.com/silverstein/blood-suite/actions/workflows/ci.yml/badge.svg)](https://github.com/silverstein/blood-suite/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 **Three compile-time air-gapped, formally verified (`pkg/verify`), zero-upload WebAssembly open-source tools written in [Blood](https://github.com/anomalyco/blood)** targeting expensive, high-friction compliance software in Legal, Healthcare, and SEC Financial Reporting.
 
 **Live Showcase Hub:** [`https://blood-suite.vercel.app`](https://blood-suite.vercel.app)

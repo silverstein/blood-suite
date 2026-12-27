@@ -30,7 +30,7 @@ jobs:
       - name: Verify All 3 Freestanding WASM Modules (Zero Host Imports)
         run: |
           (cd docket-wasm && blood check && blood lint && blood build docket.wasm.root --emit cdylib --target wasm32 -o ./docket_validator.wasm && node ./test_wasm.mjs)
-          (cd claimcheck-wasm && blood check && blood lint && blood build claimcheck.wasm_root --emit cdylib --target wasm32 -o ./claimcheck_scrubber.wasm && node ./test_wasm.mjs)
+          (cd claimcheck-wasm && blood check && blood lint && blood build claimcheck.root --emit cdylib --target wasm32 -o ./claimcheck_scrubber.wasm && node ./test_wasm.mjs)
           (cd ledgerproof-wasm && blood check && blood lint && blood build ledgerproof.wasm_root --emit cdylib --target wasm32 -o ./ledgerproof_auditor.wasm && node ./test_wasm.mjs)
 
   verify-docket-macos:
