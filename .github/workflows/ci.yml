@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  verify-all:
+  verify-linux-and-wasm:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,17 +16,39 @@ jobs:
       - name: Install Clang, LLD, and Blood v0.0.23
         run: |
           sudo apt-get update && sudo apt-get install -y clang lld
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
-          sh install.sh
-          echo "$HOME/.blood/bin" >> $GITHUB_PATH
-      - name: Verify Native Packages (Docket, ClaimCheck, LedgerProof)
+          mkdir -p "$HOME/.blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          echo "$HOME/.blood" >> $GITHUB_PATH
+          "$HOME/.blood/blood" --version
+      - name: Verify ClaimCheck & LedgerProof (Native Linux)
         run: |
-          for pkg in docket claimcheck ledgerproof; do
-            echo "=== Native: $pkg ==="
-            (cd "$pkg" && blood check && blood lint && blood test && blood build -o "./$pkg")
+          for pkg in claimcheck ledgerproof; do
+            echo "=== Native Linux: $pkg ==="
+            (cd "$pkg" && blood check && blood lint && blood test && blood build -o "./$pkg" && "./$pkg" verify)
           done
-      - name: Verify Freestanding WASM Modules (Zero Host Imports)
+      - name: Verify All 3 Freestanding WASM Modules (Zero Host Imports)
         run: |
           (cd docket-wasm && blood check && blood lint && blood build docket.wasm.root --emit cdylib --target wasm32 -o ./docket_validator.wasm && node ./test_wasm.mjs)
           (cd claimcheck-wasm && blood check && blood lint && blood build claimcheck.wasm_root --emit cdylib --target wasm32 -o ./claimcheck_scrubber.wasm && node ./test_wasm.mjs)
           (cd ledgerproof-wasm && blood check && blood lint && blood build ledgerproof.wasm_root --emit cdylib --target wasm32 -o ./ledgerproof_auditor.wasm && node ./test_wasm.mjs)
+
+  verify-docket-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood v0.0.23 (macOS arm64)
+        run: |
+          mkdir -p "$HOME/.blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          echo "$HOME/.blood" >> $GITHUB_PATH
+          "$HOME/.blood/blood" --version
+      - name: Verify Docket v0.4 (Native macOS + Metal GUI + bsqlite + pkg/verify)
+        run: |
+          cd docket
+          blood check
+          blood lint
+          blood test
+          blood build -o ./docket
+          ./docket verify
