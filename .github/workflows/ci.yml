@@ -25,7 +25,7 @@ jobs:
         run: |
           for pkg in claimcheck ledgerproof; do
             echo "=== Native Linux: $pkg ==="
-            (cd "$pkg" && blood check && blood lint && blood test && blood build -o "./$pkg" && "./$pkg" verify)
+            (cd "$pkg" && blood pkg fetch && blood check && blood lint && blood test && blood build -o "./$pkg" && "./$pkg" verify)
           done
       - name: Verify All 3 Freestanding WASM Modules (Zero Host Imports)
         run: |
@@ -47,6 +47,7 @@ jobs:
       - name: Verify Docket v0.4 (Native macOS + Metal GUI + bsqlite + pkg/verify)
         run: |
           cd docket
+          blood pkg fetch
           blood check
           blood lint
           blood test
