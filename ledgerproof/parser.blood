@@ -84,7 +84,7 @@ pub fn canonicalize_tag(raw_tag: str) -> str {
     let lo = ascii_lower_lp(base)
     if lo == "assets" || lo == "totalassets" { "Assets" }
     else if lo == "assetscurrent" || lo == "currentassets" { "AssetsCurrent" }
-    else if lo == "assetsnoncurrent" || lo == "noncurrentassets" { "AssetsNoncurrent" }
+    else if lo == "assetsnoncurrent" { "AssetsNoncurrent" }
     else if lo == "cashandcashequivalentsatcarryingvalue" || lo == "cashandcashequivalents" || lo == "cash" { "CashAndCashEquivalents" }
     else if lo == "liabilities" || lo == "totalliabilities" { "Liabilities" }
     else if lo == "liabilitiescurrent" || lo == "currentliabilities" { "LiabilitiesCurrent" }
@@ -102,7 +102,7 @@ pub fn canonicalize_tag(raw_tag: str) -> str {
     else if lo == "netcashprovidedbyusedinoperatingactivities" || lo == "operatingcashflow" { "OperatingCashFlow" }
     else if lo == "netcashprovidedbyusedininvestingactivities" || lo == "investingcashflow" { "InvestingCashFlow" }
     else if lo == "netcashprovidedbyusedinfinancingactivities" || lo == "financingcashflow" { "FinancingCashFlow" }
-    else if lo == "effectofexchangerateoncashcashequivalentsrestrictedcashandrestrictedcashequivalents" || lo == "fxeffectoncash" { "FxEffectOnCash" }
+    else if lo == "effectofexchangerateoncashcashequivalentsrestrictedcashandrestrictedcashequivalents" || lo == "effectofexchangerateoncashcashequivalentsrestrictedcashandrestrictedcashequivalentsincludingdisposalgroupanddiscontinuedoperations" || lo == "effectofexchangerateoncashcashequivalents" || lo == "fxeffectoncash" { "FxEffectOnCash" }
     else if lo == "cashcashequivalentsrestrictedcashandrestrictedcashequivalentsperiodincreasedecreaseincludingexchangerateeffect" || lo == "netchangeincash" { "NetChangeInCash" }
     else if lo == "beginningcash" || lo == "cashbeginning" { "BeginningCash" }
     else if lo == "endingcash" || lo == "cashending" || lo == "cashcashequivalentsrestrictedcashandrestrictedcashequivalents" { "EndingCash" }

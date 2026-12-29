@@ -93,4 +93,4 @@ assert.equal(r3.ok, false);
 assert.ok(r3.findings.some((f) => f.rule_id === 'EFM-BS-001' && f.delta === '$0.01'));
 
 const gz = gzipSync(wasmBytes, { level: 9 }).length;
-console.log(`PASS ledgerproof_auditor.wasm v0.2 | imports=0 | raw=${(wasmBytes.length/1024).toFixed(1)}KB | gzip=${(gz/1024).toFixed(1)}KB | 10K+S1+JSON=ALL_OK`);
+console.log(`PASS ledgerproof_auditor.wasm v0.3 | imports=0 | raw=${(wasmBytes.length/1024).toFixed(1)}KB | gzip=${(gz/1024).toFixed(1)}KB | 10K+S1+JSON=ALL_OK`);

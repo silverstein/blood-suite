@@ -206,3 +206,47 @@ test "multi-context real-world 10-K iXBRL filters dimensional segments, selects 
     // Overflow & nil guard: 25-digit number returns None safely without trapping
     assert parse_scaled_cents("9999999999999999999999999", 6, false) is .None
 }
+
+test "real-world US-GAAP quirks: ASC 280 NoncurrentAssets, ASU 2016-18 FX tag, and derived Liabilities" {
+    let quirk_ixbrl = """
+<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:xbrli="http://www.xbrl.org/2003/instance">
+<body>
+<ix:header><ix:resources>
+  <xbrli:context id="c-fy">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001018724</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:startDate>2025-01-01</xbrli:startDate><xbrli:endDate>2025-12-31</xbrli:endDate></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c-end">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001018724</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period>
+  </xbrli:context>
+</ix:resources></ix:header>
+  <ix:nonNumeric name="dei:EntityRegistrantName" contextRef="c-fy">Example MegaCap Corp</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentType" contextRef="c-fy">10-K</ix:nonNumeric>
+  <!-- ASC 280 geographic long-lived assets tag (must NOT be mapped to Balance Sheet AssetsNoncurrent) -->
+  <ix:nonFraction name="us-gaap:NoncurrentAssets" contextRef="c-end" scale="6">50,000</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsCurrent" contextRef="c-end" scale="6">120,000</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Assets" contextRef="c-end" scale="6">300,000</ix:nonFraction>
+  <!-- Omit standalone us-gaap:Liabilities; supply LiabilitiesAndStockholdersEquity + StockholdersEquity -->
+  <ix:nonFraction name="us-gaap:LiabilitiesCurrent" contextRef="c-end" scale="6">80,000</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:StockholdersEquity" contextRef="c-end" scale="6">180,000</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesAndStockholdersEquity" contextRef="c-end" scale="6">300,000</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Revenues" contextRef="c-fy" scale="6">250,000</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetIncomeLoss" contextRef="c-fy" scale="6">40,000</ix:nonFraction>
+  <!-- Extended ASU 2016-18 FX effect tag used by MSFT and AMZN -->
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInOperatingActivities" contextRef="c-fy" scale="6">50,000</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInInvestingActivities" contextRef="c-fy" scale="6" sign="-">30,000</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInFinancingActivities" contextRef="c-fy" scale="6" sign="-">15,000</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EffectOfExchangeRateOnCashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsIncludingDisposalGroupAndDiscontinuedOperations" contextRef="c-fy" scale="6">500</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsPeriodIncreaseDecreaseIncludingExchangeRateEffect" contextRef="c-fy" scale="6">5,500</ix:nonFraction>
+</body>
+</html>
+"""
+    let r = audit_filing_text(quirk_ixbrl)
+    assert r.ok
+    assert r.error_count == 0
+    assert r.warning_count == 0
+    assert r.summary.liabilities == "$120,000,000,000"
+    assert r.summary.bs_balanced
+    assert r.summary.cf_balanced
+}

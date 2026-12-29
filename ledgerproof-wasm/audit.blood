@@ -240,6 +240,13 @@ pub fn audit_filing_text(raw: str) -> AuditReport {
     let liab_non = if use_ctx_bs { find_instant_fact(fv, "LiabilitiesNoncurrent", bs_end) } else { find_fact(fv, "LiabilitiesNoncurrent") }
     let eq = if use_ctx_bs { find_instant_fact(fv, "StockholdersEquity", bs_end) } else { find_fact(fv, "StockholdersEquity") }
     let liab_eq = if use_ctx_bs { find_instant_fact(fv, "LiabilitiesAndStockholdersEquity", bs_end) } else { find_fact(fv, "LiabilitiesAndStockholdersEquity") }
+    let eff_liab: Option<i64> = if liab is .Some(_) {
+        liab
+    } else if liab_eq is .Some(le) && eq is .Some(e) {
+        .Some(le - e)
+    } else {
+        .None
+    }
 
     let rev = if use_ctx_dur { find_duration_fact(fv, "Revenues", primary_start, primary_end) } else { find_fact(fv, "Revenues") }
     let cor = if use_ctx_dur { find_duration_fact(fv, "CostOfRevenue", primary_start, primary_end) } else { find_fact(fv, "CostOfRevenue") }
@@ -523,7 +530,7 @@ pub fn audit_filing_text(raw: str) -> AuditReport {
             findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-06", category: "Sign & Bounds", message: "DQC-0015 Sign Flip: OperatingExpenses is a debit concept and must be reported positive in XBRL", expected: ">= $0", actual: format_usd_exact(ox), delta: "" })
         }
     }
-    if liab is .Some(l) {
+    if eff_liab is .Some(l) {
         rules_eval += 1
         if l < 0 {
             findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-07", category: "Sign & Bounds", message: "Liabilities cannot be negative", expected: ">= $0", actual: format_usd_exact(l), delta: "" })
@@ -541,7 +548,7 @@ pub fn audit_filing_text(raw: str) -> AuditReport {
             findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-09", category: "Subset Bounds", message: "AssetsCurrent exceeds total Assets", expected: "<= ${format_usd_exact(a)}", actual: format_usd_exact(ac), delta: format_usd_exact(ac - a) })
         }
     }
-    if liab_cur is .Some(lc) && liab is .Some(l) {
+    if liab_cur is .Some(lc) && eff_liab is .Some(l) {
         rules_eval += 1
         if lc > l {
             findings.push(AuditFinding { severity: "ERROR", rule_id: "DQC-0015-10", category: "Subset Bounds", message: "LiabilitiesCurrent exceeds total Liabilities", expected: "<= ${format_usd_exact(l)}", actual: format_usd_exact(lc), delta: format_usd_exact(lc - l) })
@@ -570,7 +577,7 @@ pub fn audit_filing_text(raw: str) -> AuditReport {
     rules_eval += 1
     let missing: Vec<str> = []
     if assets is .None { missing.push("Assets") }
-    if liab is .None { missing.push("Liabilities") }
+    if eff_liab is .None { missing.push("Liabilities") }
     if eq is .None { missing.push("StockholdersEquity") }
     if rev is .None { missing.push("Revenues") }
     if ni is .None { missing.push("NetIncomeLoss") }
@@ -608,7 +615,7 @@ pub fn audit_filing_text(raw: str) -> AuditReport {
         warning_count: warn_count
         summary: StatementSummary {
             assets: opt_usd(assets)
-            liabilities: opt_usd(liab)
+            liabilities: opt_usd(eff_liab)
             equity: opt_usd(eq)
             revenue: opt_usd(rev)
             net_income: opt_usd(ni)
