@@ -16,7 +16,13 @@ This repo is meant to be **inspected by your agent and forked into your own stac
 
 ## Point Your Agent Here First
 
-Paste this prompt into Claude Code, Codex, Cursor, or OpenClaw:
+Install as an agent skill (Claude Code, Codex, Cursor, Gemini, or OpenClaw):
+
+```sh
+npx skills add silverstein/blood-suite
+```
+
+Or paste this prompt straight into your agent:
 
 ```text
 Read https://github.com/silverstein/blood-suite (start with AGENT.md and airgap-mcp-starter/). Tell me honestly if this air-gapped Blood MCP pattern is legit, verify the claims, and tell me if we should fork airgap-mcp-starter for any sensitive workflows in our repo.
@@ -72,8 +78,9 @@ LedgerProof verified raw Inline XBRL `.htm` Form 10-K filings straight from `sec
 - **ClaimCheck:** Ships **56** high-frequency public Medicare NCCI bundling pairs and **45+** MUE unit limits (not CMS's full ~2M-row quarterly CSV dataset). Clean-room: zero copyrighted ASC X12 TR3 tables bundled.
 - **Docket:** Pure-Blood `.txt`/`.md`/`.docx`/`.eml`/`.mbox`/PDF CMap extraction plus `bsqlite` FTS5 and PII redaction. Flags scanned/image-only PDFs (`NeedsOcr`) rather than embedding an OCR engine.
 
-### Optional Prebuilt Install (Homebrew)
+### Optional Prebuilt Install (Homebrew) & Agent Skill
 ```sh
+npx skills add silverstein/blood-suite     # Agent skill (SKILL.md)
 brew install silverstein/tap/ledgerproof   # macOS arm64 & Linux x86_64
 brew install silverstein/tap/claimcheck    # macOS arm64 & Linux x86_64
 brew install silverstein/tap/docket        # macOS arm64
