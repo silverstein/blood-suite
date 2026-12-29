@@ -21,14 +21,17 @@ jobs:
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
           echo "$HOME/.blood" >> $GITHUB_PATH
           "$HOME/.blood/blood" --version
-      - name: Verify ClaimCheck & LedgerProof (Native Linux)
+      - name: Verify Air-Gapped Starter, ClaimCheck & LedgerProof (Native Linux)
         run: |
-          for pkg in claimcheck ledgerproof; do
+          for pkg in airgap-mcp-starter claimcheck ledgerproof; do
             echo "=== Native Linux: $pkg ==="
-            (cd "$pkg" && blood pkg fetch && blood check && blood lint && blood test && blood build -o "./$pkg" && "./$pkg" verify)
+            bin="$pkg"
+            if [ "$pkg" = "airgap-mcp-starter" ]; then bin="airgap-starter"; fi
+            (cd "$pkg" && blood pkg fetch && blood check && blood lint && blood test && blood build -o "./$bin" && "./$bin" verify)
           done
-      - name: Verify All 3 Freestanding WASM Modules (Zero Host Imports)
+      - name: Verify All 4 Freestanding WASM Modules (Zero Host Imports)
         run: |
+          (cd airgap-mcp-starter-wasm && blood check && blood lint && blood build airgap.wasm_root --emit cdylib --target wasm32 -o ./airgap_starter.wasm && node ./test_wasm.mjs)
           (cd docket-wasm && blood check && blood lint && blood build docket.wasm.root --emit cdylib --target wasm32 -o ./docket_validator.wasm && node ./test_wasm.mjs)
           (cd claimcheck-wasm && blood check && blood lint && blood build claimcheck.root --emit cdylib --target wasm32 -o ./claimcheck_scrubber.wasm && node ./test_wasm.mjs)
           (cd ledgerproof-wasm && blood check && blood lint && blood build ledgerproof.wasm_root --emit cdylib --target wasm32 -o ./ledgerproof_auditor.wasm && node ./test_wasm.mjs)

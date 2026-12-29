@@ -1,0 +1,51 @@
+namespace airgap
+
+test "redacts SSN, Luhn card, ABA routing, and EIN with zero false positives" {
+    let raw = sample_doc()
+    let r = redact_pii(raw)
+    assert !r.clean
+    assert r.total_redactions == 4
+    assert r.ssn_count == 1
+    assert r.card_count == 1
+    assert r.aba_count == 1
+    assert r.ein_count == 1
+    assert !r.redacted_text.contains("123-45-6789")
+    assert !r.redacted_text.contains("4111-1111-1111-1111")
+    assert !r.redacted_text.contains("021000021")
+    assert !r.redacted_text.contains("84-1234567")
+    assert r.redacted_text.contains("[REDACTED-SSN]")
+    assert r.redacted_text.contains("[REDACTED-CC]")
+    assert r.redacted_text.contains("[REDACTED-ABA]")
+    assert r.redacted_text.contains("[REDACTED-EIN]")
+    assert r.redacted_text.contains("INV-2026-0042")
+
+    // Invalid Luhn and invalid SSN area must not trigger false positives
+    let clean = redact_pii("Order 4111-1111-1111-1112 and dummy 000-45-6789 and 666-12-3456.")
+    assert clean.clean
+    assert clean.total_redactions == 0
+}
+
+test "pkg/verify exhaustively proves PII firewall and catches both leak mutants" {
+    let sp = verify.spec<FirewallSpec, FirewallState, FirewallAct>(FirewallSpec { variant: .Sound })
+    let res = sp.try_explore(.{ name: "starter_firewall", deadlock: false })
+    assert res.verdict is verify.Proof.Proved { .. }
+
+    let m1 = verify.spec<FirewallSpec, FirewallState, FirewallAct>(
+        FirewallSpec { variant: .BugSendUnredacted }
+    ).try_explore(.{ name: "m_unredacted", deadlock: false }).verdict
+    verify.breaks("send_unredacted", m1, .{}).assert_caught()
+
+    let m2 = verify.spec<FirewallSpec, FirewallState, FirewallAct>(
+        FirewallSpec { variant: .BugLeakOnRetry }
+    ).try_explore(.{ name: "m_retry", deadlock: false }).verdict
+    verify.breaks("leak_on_retry", m2, .{}).assert_caught()
+
+    let p = prove_pii_firewall()
+    assert p.proved
+    assert p.mutants_caught == 2
+}
+
+test "starter MCP catalog and session initialize cleanly" {
+    let _ = build_catalog()?
+    let _ = build_session()?
+}

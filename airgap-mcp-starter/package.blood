@@ -1,0 +1,13 @@
+Package {
+    name: "airgap_starter"
+    version: "0.1.0"
+    entry: "airgap.main"
+    // Compile-time air-gap: zero .Net, zero .Process anywhere in this binary or its deps.
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "verify", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

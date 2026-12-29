@@ -1,0 +1,163 @@
+namespace airgap
+
+// Minimal forkable air-gapped MCP server starter in Blood (`caps: [.Fs, .Stdio, .Env]`).
+// Zero .Net, zero .Process: the compiler forbids network access across every dependency.
+
+priv const MCP_NAME: str = "airgap-pii-firewall"
+priv const MCP_VERSION: str = "0.1.0"
+
+priv const SCHEMA_REDACT: str = r#"{"type":"object","properties":{"text":{"type":"string","description":"Raw text to scrub locally before sending to a cloud LLM"},"path":{"type":"string","description":"Optional local file path to read and redact offline"}}}"#
+priv const SCHEMA_EMPTY: str = r#"{"type":"object","properties":{}}"#
+
+@derive(std.Json)
+pub struct McpRedactArgs {
+    pub text: str = ""
+    pub path: str = ""
+}
+
+pub fn sample_doc() -> str {
+    """
+Tax & Vendor Onboarding Memo
+Contractor SSN: 123-45-6789
+Corporate Card: 4111-1111-1111-1111
+Wire ABA Routing: 021000021 (ACH)
+Company EIN: 84-1234567
+Invoice Ref: INV-2026-0042 (should NOT be redacted)
+"""
+}
+
+pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let s_red = mcp.Schema.parse(SCHEMA_REDACT)?
+    let s_ver = mcp.Schema.parse(SCHEMA_EMPTY)?
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new(
+            "pii_redact",
+            "Scrub SSNs, Luhn-valid payment cards, ABA routing numbers, and EINs locally with zero network capability before passing text to a cloud model.",
+            move s_red,
+        ),
+        mcp.Tool.new(
+            "pii_verify",
+            "Run the Blood pkg/verify exhaustive proof and 2/2 mutation gate on the PII firewall state machine.",
+            move s_ver,
+        ),
+    ])?
+}
+
+pub fn build_session() -> mcp.Session fails { mcp.Error } {
+    let cat = build_catalog()?
+    let cfg = mcp.Session.Config.new(MCP_NAME.clone(), MCP_VERSION.clone())
+    cfg.instructions = .Some("Compile-time air-gapped (zero network) PII firewall starter written in Blood.")
+    mcp.Session.new(move cfg, move cat)?
+}
+
+fn dispatch(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs } {
+    if call.name == "pii_redact" {
+        match try call.decode<McpRedactArgs>() {
+            .Ok(a) => {
+                let raw = if !a.path.is_empty() {
+                    std.sys.Fs.read_text(a.path) catch {
+                        std.sys.IoError { .. } => return mcp.Tool.Result.error("failed to read file")
+                        std.Malformed { .. } => return mcp.Tool.Result.error("file is not valid UTF-8")
+                    }
+                } else {
+                    a.text
+                }
+                let rep = redact_pii(raw)
+                mcp.Tool.Result.structured<RedactReport>(rep) catch {
+                    mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+                }
+            }
+            .Err(bad) => mcp.Tool.Result.error("invalid args: ${bad.format()}")
+        }
+    } else if call.name == "pii_verify" {
+        let p = prove_pii_firewall()
+        mcp.Tool.Result.structured<FirewallProofSummary>(p) catch {
+            mcp.Error { message, .. } => mcp.Tool.Result.error("encode error: ${message}")
+        }
+    } else {
+        mcp.Tool.Result.error("unknown tool: ${call.name}")
+    }
+}
+
+fn run_mcp() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    try {
+        let session = build_session()?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(ev) {
+            match move ev {
+                .CallTool { call } => {
+                    let id = call.id
+                    let res = dispatch(call)
+                    let _ = session.reply_tool(id, move res)
+                }
+                _ => ()
+            }
+        }
+        0u8
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("mcp error: ${message}"); 1u8 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("mcp stdio error: ${message}"); 1u8 }
+    }
+}
+
+fn print_report(r: RedactReport) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Redactions: ${r.total_redactions} (SSN=${r.ssn_count}, CC=${r.card_count}, ABA=${r.aba_count}, EIN=${r.ein_count})\n")?
+    for i in 0..r.matches.len() {
+        let m = r.matches[i]
+        std.sys.Stdio.write_out("  [${m.kind}] line ${m.line}: ${m.masked}\n")?
+    }
+    std.sys.Stdio.write_out("\n--- SAFE FOR CLOUD LLM ---\n${r.redacted_text}\n")?
+}
+
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        """
+airgap-starter - Forkable Air-Gapped PII Firewall & MCP Sidecar (Blood)
+Compile-time air-gapped: caps: [.Fs, .Stdio, .Env] (zero network, zero subprocesses).
+
+Usage:
+  airgap-starter demo            Redact a sample tax memo + run pkg/verify proof
+  airgap-starter redact <file>   Redact a local UTF-8 file offline
+  airgap-starter verify          Run exhaustive pkg/verify proof + 2/2 mutation gate
+  airgap-starter mcp             Start the 2-tool local stdio MCP server
+"""
+    )?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            print_usage() catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "demo" {
+            let r = redact_pii(sample_doc())
+            let p = prove_pii_firewall()
+            try {
+                print_report(r)?
+                std.sys.Stdio.write_out("\n=== FORMAL PROOF (pkg/verify) ===\n${p.summary}\n")?
+            } catch { std.sys.IoError { .. } => return 1u8 }
+            return if !r.clean && p.proved { 0u8 } else { 1u8 }
+        }
+        if cmd == "redact" && args.len() >= 2 {
+            let text = std.sys.Fs.read_text(args[1]) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("failed to read file"); return 1u8 }
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("file is not valid UTF-8"); return 1u8 }
+            }
+            print_report(redact_pii(text)) catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        if cmd == "verify" {
+            let p = prove_pii_firewall()
+            std.sys.Stdio.write_out("${p.summary}\n") catch { std.sys.IoError { .. } => return 1u8 }
+            return if p.proved && p.mutants_caught == 2 { 0u8 } else { 1u8 }
+        }
+        if cmd == "mcp" {
+            return run_mcp()
+        }
+        print_usage() catch { std.sys.IoError { .. } => return 1u8 }
+        0u8
+    }
+}

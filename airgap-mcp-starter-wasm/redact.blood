@@ -1,0 +1,217 @@
+namespace airgap
+
+// Pure-Blood offline PII firewall (`caps: []`).
+// Strips sensitive numbers locally BEFORE text ever reaches a cloud LLM:
+//   - US Social Security Numbers (SSA area/group/serial validation) -> [REDACTED-SSN]
+//   - Payment Cards (13..19 digits, strict Luhn mod-10 checksum)     -> [REDACTED-CC]
+//   - US Bank ABA Routing Numbers (9 digits, 3-7-1 checksum, context) -> [REDACTED-ABA]
+//   - US Employer ID Numbers (EIN XX-XXXXXXX, IRS prefix, context)    -> [REDACTED-EIN]
+//
+// Reports only masked last-4 values, never raw secrets.
+
+@derive(std.Json)
+pub struct PiiMatch {
+    pub kind: str
+    pub masked: str
+    pub line: u64
+}
+
+@derive(std.Json)
+pub struct RedactReport {
+    pub clean: bool
+    pub total_redactions: u64
+    pub ssn_count: u64
+    pub card_count: u64
+    pub aba_count: u64
+    pub ein_count: u64
+    pub matches: Vec<PiiMatch>
+    pub redacted_text: str
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn is_ssn(s: str) -> bool {
+    if s.len() != 11 || s.byte(3) != 45u8 || s.byte(6) != 45u8 { return false }
+    for i in 0..11u64 {
+        if i != 3 && i != 6 && !is_digit(s.byte(i)) { return false }
+    }
+    let area = (s.byte(0) - 48u8).to_u64() * 100u64 + (s.byte(1) - 48u8).to_u64() * 10u64 + (s.byte(2) - 48u8).to_u64()
+    let grp = (s.byte(4) - 48u8).to_u64() * 10u64 + (s.byte(5) - 48u8).to_u64()
+    let ser = (s.byte(7) - 48u8).to_u64() * 1000u64 + (s.byte(8) - 48u8).to_u64() * 100u64 + (s.byte(9) - 48u8).to_u64() * 10u64 + (s.byte(10) - 48u8).to_u64()
+    area != 0 && area != 666 && area < 900 && grp != 0 && ser != 0
+}
+
+fn is_ein(s: str) -> bool {
+    if s.len() != 10 || s.byte(2) != 45u8 { return false }
+    for i in 0..10u64 {
+        if i != 2 && !is_digit(s.byte(i)) { return false }
+    }
+    let p = (s.byte(0) - 48u8).to_u64() * 10u64 + (s.byte(1) - 48u8).to_u64()
+    p >= 10 && p <= 99 && p != 17 && p != 18 && p != 19 && p != 28 && p != 29 && p != 49 && p != 69 && p != 70 && p != 78 && p != 79 && p != 89
+}
+
+fn is_luhn(digits: str) -> bool {
+    let n = digits.len()
+    if n < 13 || n > 19 { return false }
+    let first = digits.byte(0)
+    if first < 51u8 || first > 54u8 { return false }
+    let all_same = for i in 1..n { if digits.byte(i) != first { break false } } else { true }
+    if all_same { return false }
+    let sum: u64 = 0
+    let dbl = false
+    let i = n
+    while i > 0 {
+        i -= 1
+        let d = (digits.byte(i) - 48u8).to_u64()
+        if dbl {
+            let v = d * 2u64
+            sum += if v > 9u64 { v - 9u64 } else { v }
+        } else {
+            sum += d
+        }
+        dbl = !dbl
+    }
+    (sum % 10u64) == 0u64
+}
+
+fn is_aba(digits: str) -> bool {
+    if digits.len() != 9 { return false }
+    let d: Vec<u64> = []
+    for i in 0..9u64 { d.push((digits.byte(i) - 48u8).to_u64()) }
+    let p = d[0] * 10u64 + d[1]
+    let ok_p = (p >= 1 && p <= 12) || (p >= 21 && p <= 32) || (p >= 61 && p <= 72) || p == 80
+    if !ok_p { return false }
+    ((3u64 * (d[0] + d[3] + d[6]) + 7u64 * (d[1] + d[4] + d[7]) + (d[2] + d[5] + d[8])) % 10u64) == 0u64
+}
+
+struct Span {
+    start: u64
+    end: u64
+    token: str
+}
+
+/// Detect and redact SSNs, Luhn-valid payment cards, ABA routing numbers, and EINs.
+pub fn redact_pii(text: str) -> RedactReport {
+    let lines = text.lines()
+    let out_lines: Vec<str> = []
+    let matches: Vec<PiiMatch> = []
+    let ssn: u64 = 0
+    let card: u64 = 0
+    let aba: u64 = 0
+    let ein: u64 = 0
+
+    for lidx in 0..lines.len() {
+        let ln = lines[lidx]
+        let lo = ascii_lower(ln)
+        let aba_ctx = lo.contains("routing") || lo.contains("aba") || lo.contains("wire") || lo.contains("ach") || lo.contains("bank")
+        let ein_ctx = lo.contains("ein") || lo.contains("tax id") || lo.contains("tin") || lo.contains("fein") || lo.contains("employer")
+        let spans: Vec<Span> = []
+        let n = ln.len()
+        let i: u64 = 0
+
+        while i < n {
+            if !is_digit(ln.byte(i)) || (i > 0 && is_word(ln.byte(i - 1))) {
+                i += 1
+                continue
+            }
+            if i + 11 <= n && (i + 11 == n || !is_word(ln.byte(i + 11))) {
+                let cand = ln[i..(i + 11)].clone()
+                if is_ssn(cand) {
+                    let tail = cand[7..11].clone()
+                    spans.push(Span { start: i, end: i + 11, token: "[REDACTED-SSN]" })
+                    matches.push(PiiMatch { kind: "SSN", masked: "***-**-${tail}", line: lidx + 1u64 })
+                    ssn += 1
+                    i += 11
+                    continue
+                }
+            }
+            if ein_ctx && i + 10 <= n && (i + 10 == n || !is_word(ln.byte(i + 10))) {
+                let cand = ln[i..(i + 10)].clone()
+                if is_ein(cand) {
+                    let tail = cand[6..10].clone()
+                    spans.push(Span { start: i, end: i + 10, token: "[REDACTED-EIN]" })
+                    matches.push(PiiMatch { kind: "EIN", masked: "**-***${tail}", line: lidx + 1u64 })
+                    ein += 1
+                    i += 10
+                    continue
+                }
+            }
+            let j = i
+            let db = std.bytes.Bytes.new()
+            let last_d = i
+            while j < n {
+                let c = ln.byte(j)
+                if is_digit(c) { db.push_byte(c); j += 1; last_d = j }
+                else if (c == 45u8 || c == 32u8) && j + 1 < n && is_digit(ln.byte(j + 1)) { j += 1 }
+                else { break }
+            }
+            let ds = match try db.to_str() {
+                .Ok(s) => s
+                .Err(_) => "0"
+            }
+            let after_ok = (last_d == n) || !is_word(ln.byte(last_d))
+            if after_ok && ds.len() >= 13 && ds.len() <= 19 && is_luhn(ds) {
+                let tail = ds[(ds.len() - 4)..ds.len()].clone()
+                spans.push(Span { start: i, end: last_d, token: "[REDACTED-CC]" })
+                matches.push(PiiMatch { kind: "CREDIT_CARD", masked: "****-****-****-${tail}", line: lidx + 1u64 })
+                card += 1
+                i = last_d
+                continue
+            }
+            if aba_ctx && after_ok && ds.len() == 9 && last_d == i + 9 && is_aba(ds) {
+                let tail = ds[5..9].clone()
+                spans.push(Span { start: i, end: last_d, token: "[REDACTED-ABA]" })
+                matches.push(PiiMatch { kind: "ABA_ROUTING", masked: "*****${tail}", line: lidx + 1u64 })
+                aba += 1
+                i = last_d
+                continue
+            }
+            i = if last_d > i { last_d } else { i + 1 }
+        }
+
+        if spans.is_empty() {
+            out_lines.push(ln.clone())
+        } else {
+            let rb = std.bytes.Bytes.with_capacity(ln.len() + 32)
+            let cur: u64 = 0
+            for si in 0..spans.len() {
+                if spans[si].start > cur { rb.push_str(ln[cur..spans[si].start]) }
+                rb.push_str(spans[si].token)
+                cur = spans[si].end
+            }
+            if cur < ln.len() { rb.push_str(ln[cur..ln.len()]) }
+            let red = match try rb.to_str() {
+                .Ok(s) => s
+                .Err(_) => ln.clone()
+            }
+            out_lines.push(red)
+        }
+    }
+
+    let total = matches.len()
+    RedactReport {
+        clean: total == 0
+        total_redactions: total
+        ssn_count: ssn
+        card_count: card
+        aba_count: aba
+        ein_count: ein
+        matches
+        redacted_text: std.text.join(out_lines, "\n")
+    }
+}

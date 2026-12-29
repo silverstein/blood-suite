@@ -1,0 +1,8 @@
+Package {
+    name: "airgap_starter_wasm"
+    version: "0.1.0"
+    entry: "airgap.wasm_root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["airgap_wasm_*"] }
+}
