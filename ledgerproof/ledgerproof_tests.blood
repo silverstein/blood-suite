@@ -122,3 +122,87 @@ test "ledgerproof MCP 4-tool catalog and session initialize cleanly" {
     let _ = build_ledgerproof_catalog()?
     let _ = build_ledgerproof_session()?
 }
+
+test "multi-context real-world 10-K iXBRL filters dimensional segments, selects latest FY, and rolls opening cash" {
+    let real_style = """
+<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:xbrldi="http://xbrl.org/2006/xbrldi">
+<body>
+<ix:header><ix:resources>
+  <xbrli:context id="c-seg">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000320193</xbrli:identifier>
+      <xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">aapl:AmericasSegmentMember</xbrldi:explicitMember></xbrli:segment>
+    </xbrli:entity>
+    <xbrli:period><xbrli:startDate>2025-09-28</xbrli:startDate><xbrli:endDate>2026-09-26</xbrli:endDate></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c-fy26">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000320193</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:startDate>2025-09-28</xbrli:startDate><xbrli:endDate>2026-09-26</xbrli:endDate></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c-fy25">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000320193</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:startDate>2024-09-29</xbrli:startDate><xbrli:endDate>2025-09-27</xbrli:endDate></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c-inst26">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000320193</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:instant>2026-09-26</xbrli:instant></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c-inst25">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000320193</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:instant>2025-09-27</xbrli:instant></xbrli:period>
+  </xbrli:context>
+</ix:resources></ix:header>
+  <ix:nonNumeric name="dei:EntityRegistrantName" contextRef="c-fy26">Apple Inc.</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentType" contextRef="c-fy26">10-K</ix:nonNumeric>
+  <!-- Segment revenue appears FIRST (must be ignored for consolidated check) -->
+  <ix:nonFraction name="us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax" contextRef="c-seg" scale="6">200,000</ix:nonFraction>
+  <!-- Prior year FY2025 consolidated revenue & balance sheet -->
+  <ix:nonFraction name="us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax" contextRef="c-fy25" scale="6">416,161</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents" contextRef="c-inst25" scale="6">35,934</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Assets" contextRef="c-inst25" scale="6">359,241</ix:nonFraction>
+  <!-- Current year FY2026 consolidated statements (exact Apple FY2026 10-K figures in USD millions) -->
+  <ix:nonFraction name="us-gaap:CashAndCashEquivalentsAtCarryingValue" contextRef="c-inst26" scale="6">36,305</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents" contextRef="c-inst26" scale="6">36,305</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsCurrent" contextRef="c-inst26" scale="6">173,857</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsNoncurrent" contextRef="c-inst26" scale="6">230,691</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Assets" contextRef="c-inst26" scale="6">404,548</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesCurrent" contextRef="c-inst26" scale="6">169,915</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesNoncurrent" contextRef="c-inst26" scale="6">122,540</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Liabilities" contextRef="c-inst26" scale="6">292,455</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:StockholdersEquity" contextRef="c-inst26" scale="6">112,093</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax" contextRef="c-fy26" scale="6">478,834</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CostOfGoodsAndServicesSold" contextRef="c-fy26" scale="6">245,232</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:GrossProfit" contextRef="c-fy26" scale="6">233,602</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:OperatingExpenses" contextRef="c-fy26" scale="6">75,539</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:OperatingIncomeLoss" contextRef="c-fy26" scale="6">158,063</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest" contextRef="c-fy26" scale="6">159,237</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:IncomeTaxExpenseBenefit" contextRef="c-fy26" scale="6">27,062</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetIncomeLoss" contextRef="c-fy26" scale="6">132,175</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfSharesOutstandingBasic" contextRef="c-fy26" scale="3">14,661,935</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding" contextRef="c-fy26" scale="3">14,720,306</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareBasic" contextRef="c-fy26" scale="0">9.01</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareDiluted" contextRef="c-fy26" scale="0">8.98</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInOperatingActivities" contextRef="c-fy26" scale="6">145,097</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInInvestingActivities" contextRef="c-fy26" scale="6" sign="-">17,280</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInFinancingActivities" contextRef="c-fy26" scale="6" sign="-">127,446</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsPeriodIncreaseDecreaseIncludingExchangeRateEffect" contextRef="c-fy26" scale="6">371</ix:nonFraction>
+</body>
+</html>
+"""
+    let r = audit_filing_text(real_style)
+    assert r.ok
+    assert r.error_count == 0
+    assert r.warning_count == 0
+    assert r.contexts_parsed == 5
+    assert r.consolidated_contexts == 4
+    assert r.period == "2025-09-28..2026-09-26"
+    assert r.summary.assets == "$404,548,000,000"
+    assert r.summary.revenue == "$478,834,000,000"
+    assert r.summary.net_income == "$132,175,000,000"
+    assert r.summary.ending_cash == "$36,305,000,000"
+    assert r.summary.bs_balanced
+    assert r.summary.cf_balanced
+    assert r.rules_evaluated >= 24
+
+    // Overflow & nil guard: 25-digit number returns None safely without trapping
+    assert parse_scaled_cents("9999999999999999999999999", 6, false) is .None
+}

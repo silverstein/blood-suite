@@ -2,10 +2,11 @@ namespace ledgerproof
 
 // Pure-Blood clean-room parser for SEC EDGAR financial filings (`caps: []`):
 // Supports:
-//   1. Inline XBRL (iXBRL HTML): <ix:nonFraction name="us-gaap:Assets" scale="6" sign="-">125.40</ix:nonFraction>
-//   2. XBRL XML Instance:        <us-gaap:Assets contextRef="FY2025" unitRef="USD">125400000</us-gaap:Assets>
-//   3. Compact Filing JSON:      {"entity":"...", "cik":"...", "form":"10-K", "period":"FY2025", "facts":[...]}
-//   4. Simple Statement CSV:     tag,period,value,unit
+//   1. Real-world Inline XBRL (iXBRL HTML), including multi-MB 10-K/10-Q filings with
+//      <xbrli:context> period & dimensional/segment filtering, scale, sign, xsi:nil, zerodash.
+//   2. XBRL XML Instance:   <us-gaap:Assets contextRef="FY2025" unitRef="USD">125400000</us-gaap:Assets>
+//   3. Compact Filing JSON: {"entity":"...", "cik":"...", "form":"10-K", "period":"FY2025", "facts":[...]}
+//   4. Simple Statement CSV: tag,value[,unit[,period[,statement]]]
 //
 // All monetary facts are parsed into exact signed integer cents (`i64`) with zero floating-point drift.
 
@@ -27,6 +28,14 @@ pub struct RawJsonFiling {
     pub facts: Vec<RawJsonFact> = []
 }
 
+pub struct XbrlContext {
+    pub id: str
+    pub is_dimensional: bool
+    pub is_instant: bool
+    pub start_date: str
+    pub end_date: str
+}
+
 @derive(std.Json)
 pub struct FilingFact {
     pub tag: str
@@ -38,6 +47,10 @@ pub struct FilingFact {
     pub period: str
     pub statement: str
     pub line: u64
+    pub is_dimensional: bool
+    pub is_instant: bool
+    pub start_date: str
+    pub end_date: str
 }
 
 pub struct ParsedFiling {
@@ -46,6 +59,8 @@ pub struct ParsedFiling {
     pub cik: str
     pub form: str
     pub period: str
+    pub contexts_parsed: u64
+    pub consolidated_contexts: u64
     pub facts: Vec<FilingFact>
     pub parse_errors: Vec<str>
 }
@@ -62,7 +77,6 @@ pub fn ascii_lower_lp(s: str) -> str {
 /// Normalize US-GAAP / DEI tag aliases to canonical LedgerProof concept names.
 pub fn canonicalize_tag(raw_tag: str) -> str {
     let t = raw_tag.trim()
-    // Strip namespace prefix (us-gaap:, dei:, ifrs-full:, etc.)
     let base = match try t.find(":") {
         .Ok(pos) => t[(pos + 1)..t.len()].clone()
         .Err(_) => t.clone()
@@ -103,6 +117,37 @@ pub fn canonicalize_tag(raw_tag: str) -> str {
     else { base }
 }
 
+fn is_core_statement_tag(canon: str) -> bool {
+    canon == "Assets"
+        || canon == "AssetsCurrent"
+        || canon == "AssetsNoncurrent"
+        || canon == "CashAndCashEquivalents"
+        || canon == "Liabilities"
+        || canon == "LiabilitiesCurrent"
+        || canon == "LiabilitiesNoncurrent"
+        || canon == "StockholdersEquity"
+        || canon == "LiabilitiesAndStockholdersEquity"
+        || canon == "Revenues"
+        || canon == "CostOfRevenue"
+        || canon == "GrossProfit"
+        || canon == "OperatingExpenses"
+        || canon == "OperatingIncomeLoss"
+        || canon == "IncomeBeforeTaxes"
+        || canon == "IncomeTaxExpenseBenefit"
+        || canon == "NetIncomeLoss"
+        || canon == "OperatingCashFlow"
+        || canon == "InvestingCashFlow"
+        || canon == "FinancingCashFlow"
+        || canon == "FxEffectOnCash"
+        || canon == "NetChangeInCash"
+        || canon == "BeginningCash"
+        || canon == "EndingCash"
+        || canon == "EarningsPerShareBasic"
+        || canon == "EarningsPerShareDiluted"
+        || canon == "WeightedAverageSharesBasic"
+        || canon == "WeightedAverageSharesDiluted"
+}
+
 fn pow10_i64(exp: i64) -> i64 {
     let r: i64 = 1
     let e = if exp < 0 { 0i64 } else if exp > 12 { 12i64 } else { exp }
@@ -112,12 +157,30 @@ fn pow10_i64(exp: i64) -> i64 {
     r
 }
 
+/// Strip leading zeros from an ASCII digit string so overflow guards measure true magnitude.
+fn strip_leading_zeros(digits: str) -> str {
+    let i: u64 = 0
+    while i + 1 < digits.len() && digits.byte(i) == 48u8 {
+        i += 1
+    }
+    if i == 0 { digits.clone() } else { digits[i..digits.len()].clone() }
+}
+
+fn is_dash_placeholder(s: str) -> bool {
+    if s == "-" { return true }
+    if s.len() == 3u64 && s.byte(0) == 226u8 && s.byte(1) == 128u8 {
+        let b2 = s.byte(2)
+        return b2 == 147u8 || b2 == 148u8
+    }
+    false
+}
+
 /// Parse a decimal financial string (commas, optional `$`, accounting parentheses `(123.45)`,
 /// leading `-`, and XBRL `scale` exponent like `scale=6` for millions) into exact signed integer cents (`i64`).
-/// For shares or non-currency units, still stores `value * 100` (hundredths) so arithmetic stays uniform and exact.
+/// Returns `.None` without trapping if the value exceeds `i64` range (18 decimal digits).
 pub fn parse_scaled_cents(raw: str, scale: i64, force_neg: bool) -> Option<i64> {
     let s = raw.trim().replace(",", "").replace("$", "").replace(" ", "")
-    if s.is_empty() || s == "-" || s == "—" { return .None }
+    if s.is_empty() || is_dash_placeholder(s) { return .None }
     let neg = force_neg
     if s.starts_with("(") && s.ends_with(")") && s.len() >= 2 {
         neg = !neg
@@ -141,7 +204,6 @@ pub fn parse_scaled_cents(raw: str, scale: i64, force_neg: bool) -> Option<i64> 
             int_part = s.clone()
         }
     }
-    // Validate digits
     for i in 0..int_part.len() {
         let b = int_part.byte(i)
         if b < 48u8 || b > 57u8 { return .None }
@@ -151,22 +213,26 @@ pub fn parse_scaled_cents(raw: str, scale: i64, force_neg: bool) -> Option<i64> 
         if b < 48u8 || b > 57u8 { return .None }
     }
 
-    // Total decimal shift to reach cents = scale + 2.
     let shift = scale + 2i64
-    let combined = int_part.clone()
-    combined.push(frac_part)
+    let raw_combined = int_part.clone()
+    raw_combined.push(frac_part)
+    let combined = strip_leading_zeros(raw_combined)
     let frac_len = frac_part.len().to_i64()
 
-    // Effective digits to keep or pad: we want `combined * 10^(shift - frac_len)`
     let delta = shift - frac_len
     let val: i64 = 0
     if delta >= 0 {
-        let base_num = if combined.is_empty() { 0i64 } else {
-            let p: Option<i64> = try std.num.parse_i64(combined)
-            match p {
-                .Some(v) => v
-                .None => return .None
-            }
+        if combined == "0" || combined.is_empty() {
+            return .Some(0i64)
+        }
+        // Guard against i64 overflow (max ~9.22e18, cap at 18 digits)
+        if combined.len().to_i64() + delta > 18i64 {
+            return .None
+        }
+        let p: Option<i64> = try std.num.parse_i64(combined)
+        let base_num = match p {
+            .Some(v) => v
+            .None => return .None
         }
         val = base_num * pow10_i64(delta)
     } else {
@@ -174,7 +240,10 @@ pub fn parse_scaled_cents(raw: str, scale: i64, force_neg: bool) -> Option<i64> 
         if drop >= combined.len() {
             val = 0i64
         } else {
-            let keep = combined[0..(combined.len() - drop)].clone()
+            let keep = strip_leading_zeros(combined[0..(combined.len() - drop)].clone())
+            if keep.len() > 18u64 {
+                return .None
+            }
             let p: Option<i64> = try std.num.parse_i64(keep)
             match p {
                 .Some(v) => val = v
@@ -209,6 +278,18 @@ pub fn format_usd_exact(cents: i64) -> str {
     out.to_str() catch { std.Malformed { .. } => "$0" }
 }
 
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn extract_tag_name(open_tag: str) -> str {
+    let i: u64 = 0
+    while i < open_tag.len() && !is_ascii_ws(open_tag.byte(i)) {
+        i += 1
+    }
+    open_tag[0..i].clone()
+}
+
 fn extract_attr(tag_head: str, attr_name: str) -> str {
     let needle_dq = "${attr_name}=\""
     match try tag_head.find(needle_dq) {
@@ -235,6 +316,101 @@ fn extract_attr(tag_head: str, attr_name: str) -> str {
     ""
 }
 
+fn extract_inner_one(body: str, nm: str) -> str {
+    let open_needle = "<${nm}"
+    match try body.find(open_needle) {
+        .Ok(pos) => {
+            match try body.find_from(">", pos) {
+                .Ok(gt) => {
+                    let close_needle = "</${nm}>"
+                    match try body.find_from(close_needle, gt + 1) {
+                        .Ok(end) => return body[(gt + 1)..end].trim()
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    ""
+}
+
+fn extract_inner_elem(body: str, elem_a: str, elem_b: str) -> str {
+    let a = extract_inner_one(body, elem_a)
+    if !a.is_empty() { a } else { extract_inner_one(body, elem_b) }
+}
+
+/// Pre-pass over `<xbrli:context>` and `<context>` blocks anywhere in an iXBRL/XBRL document.
+/// Captures whether each context is consolidated vs. dimensional/segment and its instant or duration dates.
+pub fn parse_xbrl_contexts(text: str) -> Map<str, XbrlContext> {
+    let ctxs = Map.new<str, XbrlContext>()
+    let prefixes = ["<xbrli:context", "<context"]
+    let closes = ["</xbrli:context>", "</context>"]
+    for k in 0..prefixes.len() {
+        let open_pat = prefixes[k]
+        let close_pat = closes[k]
+        let pos: u64 = 0
+        while pos < text.len() {
+            match try text.find_from(open_pat, pos) {
+                .Err(_) => break
+                .Ok(lt) => {
+                    let after_name = lt + open_pat.len()
+                    if after_name < text.len() {
+                        let nb = text.byte(after_name)
+                        if !is_ascii_ws(nb) && nb != 62u8 {
+                            pos = after_name
+                            continue
+                        }
+                    }
+                    match try text.find_from(">", after_name) {
+                        .Err(_) => break
+                        .Ok(gt) => {
+                            let head = text[(lt + 1)..gt].clone()
+                            match try text.find_from(close_pat, gt + 1) {
+                                .Err(_) => {
+                                    pos = gt + 1
+                                    continue
+                                }
+                                .Ok(end_pos) => {
+                                    let body = text[(gt + 1)..end_pos].clone()
+                                    pos = end_pos + close_pat.len()
+                                    let id = extract_attr(head, "id")
+                                    if id.is_empty() { continue }
+                                    let is_dim = body.contains("segment")
+                                        || body.contains("explicitMember")
+                                        || body.contains("typedMember")
+                                    let inst = extract_inner_elem(body, "xbrli:instant", "instant")
+                                    if !inst.is_empty() {
+                                        ctxs.insert(id.clone(), XbrlContext {
+                                            id
+                                            is_dimensional: is_dim
+                                            is_instant: true
+                                            start_date: ""
+                                            end_date: inst
+                                        })
+                                    } else {
+                                        let sd = extract_inner_elem(body, "xbrli:startDate", "startDate")
+                                        let ed = extract_inner_elem(body, "xbrli:endDate", "endDate")
+                                        ctxs.insert(id.clone(), XbrlContext {
+                                            id
+                                            is_dimensional: is_dim
+                                            is_instant: false
+                                            start_date: sd
+                                            end_date: ed
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ctxs
+}
+
 fn strip_inner_tags(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let in_tag = false
@@ -247,9 +423,32 @@ fn strip_inner_tags(raw: str) -> str {
     out.to_str() catch { std.Malformed { .. } => raw.clone() }
 }
 
+fn decode_basic_entities(s: str) -> str {
+    s.replace("&#160;", " ")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#8212;", "-")
+        .replace("&#8211;", "-")
+        .trim()
+}
+
+fn count_consolidated_contexts(ctxs: Map<str, XbrlContext>) -> u64 {
+    let total: u64 = 0
+    ctxs.for_each { _, c =>
+        if !c.is_dimensional { total += 1 }
+    }
+    total
+}
+
 fn parse_ixbrl_or_xml(text: str) -> ParsedFiling {
     let is_ixbrl = text.contains("ix:nonFraction") || text.contains("ix:nonNumeric")
     let fmt = if is_ixbrl { "iXBRL" } else { "XBRL-XML" }
+    let ctx_map = parse_xbrl_contexts(text)
+    let ctx_count = ctx_map.len()
+    let cons_count = count_consolidated_contexts(ctx_map)
+
     let entity = ""
     let cik = ""
     let form = "10-K"
@@ -265,7 +464,6 @@ fn parse_ixbrl_or_xml(text: str) -> ParsedFiling {
         match try text.find_from("<", pos) {
             .Err(_) => break
             .Ok(lt) => {
-                // Count newlines between pos and lt
                 for k in pos..lt {
                     if text.byte(k) == 10u8 { line_num += 1 }
                 }
@@ -277,26 +475,36 @@ fn parse_ixbrl_or_xml(text: str) -> ParsedFiling {
                         if open_tag.starts_with("/") || open_tag.starts_with("!") || open_tag.starts_with("?") || open_tag.ends_with("/") {
                             continue
                         }
-                        // Extract tag name (up to space or end)
-                        let sp = match try open_tag.find(" ") {
-                            .Ok(p) => p
-                            .Err(_) => open_tag.len()
-                        }
-                        let tag_name = open_tag[0..sp].clone()
+                        let tag_name = extract_tag_name(open_tag)
                         let is_ix_num = tag_name == "ix:nonFraction"
                         let is_ix_txt = tag_name == "ix:nonNumeric"
                         let is_gaap = tag_name.starts_with("us-gaap:") || tag_name.starts_with("dei:")
                         if !is_ix_num && !is_ix_txt && !is_gaap {
                             continue
                         }
+                        // For ix:nonNumeric text blocks, only consume DEI header scalars;
+                        // skip jumping past footnote textblocks that may wrap nested ix:nonFraction facts.
+                        if is_ix_txt {
+                            let nm_attr = extract_attr(open_tag, "name")
+                            let nm_canon = canonicalize_tag(nm_attr)
+                            if nm_canon != "EntityRegistrantName"
+                                && nm_canon != "EntityCentralIndexKey"
+                                && nm_canon != "DocumentType"
+                                && nm_canon != "DocumentPeriodEndDate"
+                            {
+                                continue
+                            }
+                        }
                         let close_needle = "</${tag_name}>"
                         match try text.find_from(close_needle, pos) {
                             .Err(_) => {
-                                errs.push("Line ${line_num}: unclosed tag <${tag_name}>")
+                                if is_core_statement_tag(canonicalize_tag(if is_ix_num || is_ix_txt { extract_attr(open_tag, "name") } else { tag_name.clone() })) {
+                                    errs.push("Line ${line_num}: unclosed tag <${tag_name}>")
+                                }
                                 continue
                             }
                             .Ok(end_pos) => {
-                                let inner = strip_inner_tags(text[pos..end_pos].clone()).trim()
+                                let inner = decode_basic_entities(strip_inner_tags(text[pos..end_pos].clone()))
                                 pos = end_pos + close_needle.len()
 
                                 let concept = if is_ix_num || is_ix_txt {
@@ -305,16 +513,32 @@ fn parse_ixbrl_or_xml(text: str) -> ParsedFiling {
                                     tag_name.clone()
                                 }
                                 let canon = canonicalize_tag(concept)
-                                let ctx = extract_attr(open_tag, "contextRef")
+                                let ctx_ref = extract_attr(open_tag, "contextRef")
                                 let unit = extract_attr(open_tag, "unitRef")
                                 let stmt = extract_attr(open_tag, "statement")
                                 if unit.is_empty() { unit = "USD" }
 
-                                if canon == "EntityRegistrantName" { entity = inner.clone(); continue }
-                                if canon == "EntityCentralIndexKey" { cik = inner.clone(); continue }
-                                if canon == "DocumentType" { form = inner.clone(); continue }
-                                if canon == "DocumentPeriodEndDate" { period = inner.clone(); continue }
+                                if canon == "EntityRegistrantName" {
+                                    if entity.is_empty() && !inner.is_empty() { entity = inner.clone() }
+                                    continue
+                                }
+                                if canon == "EntityCentralIndexKey" {
+                                    if cik.is_empty() && !inner.is_empty() { cik = inner.clone() }
+                                    continue
+                                }
+                                if canon == "DocumentType" {
+                                    if !inner.is_empty() { form = inner.clone() }
+                                    continue
+                                }
+                                if canon == "DocumentPeriodEndDate" {
+                                    if period.is_empty() && !inner.is_empty() { period = inner.clone() }
+                                    continue
+                                }
                                 if is_ix_txt { continue }
+
+                                // Skip explicitly nil facts cleanly
+                                let nil_attr = extract_attr(open_tag, "xsi:nil")
+                                if nil_attr == "true" || nil_attr == "1" { continue }
 
                                 let scale_str = extract_attr(open_tag, "scale")
                                 let scale: i64 = if !scale_str.is_empty() {
@@ -325,9 +549,33 @@ fn parse_ixbrl_or_xml(text: str) -> ParsedFiling {
                                 }
                                 let sign_attr = extract_attr(open_tag, "sign")
                                 let force_neg = sign_attr == "-"
-                                match parse_scaled_cents(inner, scale, force_neg) {
+                                let ix_fmt = ascii_lower_lp(extract_attr(open_tag, "format"))
+                                let is_zero_dash = ix_fmt.contains("zerodash") || is_dash_placeholder(inner)
+
+                                let parsed_cents: Option<i64> = if is_zero_dash {
+                                    .Some(0i64)
+                                } else {
+                                    parse_scaled_cents(inner, scale, force_neg)
+                                }
+
+                                let is_dim = false
+                                let is_inst = false
+                                let sdate = ""
+                                let edate = ""
+                                if !ctx_ref.is_empty() {
+                                    if ctx_map.get_view(ctx_ref) is .Some(cx) {
+                                        is_dim = cx.is_dimensional
+                                        is_inst = cx.is_instant
+                                        sdate = cx.start_date.clone()
+                                        edate = cx.end_date.clone()
+                                    }
+                                }
+
+                                match parsed_cents {
                                     .Some(cents) => {
-                                        if period.is_empty() && !ctx.is_empty() { period = ctx.clone() }
+                                        if period.is_empty() && !ctx_ref.is_empty() {
+                                            period = if !edate.is_empty() { edate.clone() } else { ctx_ref.clone() }
+                                        }
                                         facts.push(FilingFact {
                                             tag: concept
                                             canonical: canon
@@ -335,13 +583,20 @@ fn parse_ixbrl_or_xml(text: str) -> ParsedFiling {
                                             cents
                                             scale
                                             unit
-                                            period: ctx
+                                            period: ctx_ref
                                             statement: stmt
                                             line: line_num
+                                            is_dimensional: is_dim
+                                            is_instant: is_inst
+                                            start_date: sdate
+                                            end_date: edate
                                         })
                                     }
                                     .None => {
-                                        errs.push("Line ${line_num}: non-numeric value '${inner}' in ${concept}")
+                                        // Only emit parse errors for core statement concepts (ignore custom footnote ratios / overflows)
+                                        if is_core_statement_tag(canon) && !is_dim {
+                                            errs.push("Line ${line_num}: non-numeric or overflow value '${inner}' in ${concept}")
+                                        }
                                     }
                                 }
                             }
@@ -358,6 +613,8 @@ fn parse_ixbrl_or_xml(text: str) -> ParsedFiling {
         cik
         form
         period: if period.is_empty() { "FY" } else { period }
+        contexts_parsed: ctx_count
+        consolidated_contexts: cons_count
         facts
         parse_errors: errs
     }
@@ -375,6 +632,8 @@ fn parse_json_filing(text: str) -> ParsedFiling {
                 cik: ""
                 form: ""
                 period: ""
+                contexts_parsed: 0
+                consolidated_contexts: 0
                 facts
                 parse_errors: errs
             }
@@ -395,6 +654,10 @@ fn parse_json_filing(text: str) -> ParsedFiling {
                             period: if f.period.is_empty() { raw.period.clone() } else { f.period.clone() }
                             statement: f.statement.clone()
                             line: i + 1u64
+                            is_dimensional: false
+                            is_instant: false
+                            start_date: ""
+                            end_date: ""
                         })
                     }
                     .None => {
@@ -408,6 +671,8 @@ fn parse_json_filing(text: str) -> ParsedFiling {
                 cik: raw.cik
                 form: if raw.form.is_empty() { "10-K" } else { raw.form }
                 period: if raw.period.is_empty() { "FY" } else { raw.period }
+                contexts_parsed: 0
+                consolidated_contexts: 0
                 facts
                 parse_errors: errs
             }
@@ -450,6 +715,10 @@ fn parse_csv_filing(text: str) -> ParsedFiling {
                     period: per
                     statement: stmt
                     line: i + 1u64
+                    is_dimensional: false
+                    is_instant: false
+                    start_date: ""
+                    end_date: ""
                 })
             }
             .None => errs.push("CSV line ${i + 1} (${tag}): invalid numeric value '${val}'")
@@ -461,6 +730,8 @@ fn parse_csv_filing(text: str) -> ParsedFiling {
         cik: ""
         form: "10-K"
         period
+        contexts_parsed: 0
+        consolidated_contexts: 0
         facts
         parse_errors: errs
     }

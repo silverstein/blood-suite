@@ -3,7 +3,7 @@ namespace ledgerproof
 // LedgerProof CLI + 4-tool compile-time air-gapped MCP stdio server (`caps: [.Fs, .Stdio, .Env]`).
 
 priv const MCP_NAME: str = "ledgerproof"
-priv const MCP_VERSION: str = "0.1.0"
+priv const MCP_VERSION: str = "0.2.0"
 
 priv const SCHEMA_AUDIT: str = r#"{"type":"object","properties":{"content":{"type":"string","description":"Raw SEC iXBRL HTML, XBRL XML, Filing JSON, or CSV statement text"}},"required":["content"]}"#
 priv const SCHEMA_RECONCILE: str = r#"{"type":"object","properties":{"assets":{"type":"string"},"liabilities":{"type":"string"},"equity":{"type":"string"},"revenues":{"type":"string"},"cost_of_revenue":{"type":"string"},"gross_profit":{"type":"string"},"operating_cf":{"type":"string"},"investing_cf":{"type":"string"},"financing_cf":{"type":"string"},"beginning_cash":{"type":"string"},"ending_cash":{"type":"string"},"bs_cash":{"type":"string"}}}"#
@@ -202,8 +202,12 @@ fn print_report(r: AuditReport) needs { std.sys.Stdio } fails { std.sys.IoError 
     let status = if r.ok { "PASS" } else { "FAIL" }
     std.sys.Stdio.write_out("=== LEDGERPROOF SEC XBRL AUDIT [${status}] ===\n")?
     std.sys.Stdio.write_out("Entity: ${r.entity} | Form: ${r.form} | Period: ${r.period} | Format: ${r.format}\n")?
-    std.sys.Stdio.write_out("Facts: ${r.facts_parsed} | Rules evaluated: ${r.rules_evaluated} | Errors: ${r.error_count} | Warnings: ${r.warning_count}\n")?
-    std.sys.Stdio.write_out("Assets: ${r.summary.assets} | Liabilities: ${r.summary.liabilities} | Equity: ${r.summary.equity} | Rev: ${r.summary.revenue} | NI: ${r.summary.net_income}\n")?
+    if r.contexts_parsed > 0u64 {
+        std.sys.Stdio.write_out("Contexts: ${r.contexts_parsed} (${r.consolidated_contexts} consolidated) | Facts: ${r.facts_parsed} | Rules evaluated: ${r.rules_evaluated} | Errors: ${r.error_count} | Warnings: ${r.warning_count}\n")?
+    } else {
+        std.sys.Stdio.write_out("Facts: ${r.facts_parsed} | Rules evaluated: ${r.rules_evaluated} | Errors: ${r.error_count} | Warnings: ${r.warning_count}\n")?
+    }
+    std.sys.Stdio.write_out("Assets: ${r.summary.assets} | Liabilities: ${r.summary.liabilities} | Equity: ${r.summary.equity} | Rev: ${r.summary.revenue} | NI: ${r.summary.net_income} | EndCash: ${r.summary.ending_cash}\n")?
     for i in 0..r.findings.len() {
         let f = r.findings[i]
         let det = if !f.delta.is_empty() { " (expected ${f.expected}, actual ${f.actual}, delta ${f.delta})" } else { " (expected ${f.expected}, actual ${f.actual})" }
@@ -214,7 +218,7 @@ fn print_report(r: AuditReport) needs { std.sys.Stdio } fails { std.sys.IoError 
 fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
         """
-LedgerProof v0.1 - Air-Gapped SEC EDGAR iXBRL / XBRL Financial Statement Verifier (Blood)
+LedgerProof v0.2 - Air-Gapped SEC EDGAR iXBRL / XBRL Financial Statement Verifier (Blood)
 Compile-time air-gapped: caps: [.Fs, .Stdio, .Env] (zero network, zero MNPI upload).
 
 Usage:

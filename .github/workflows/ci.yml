@@ -13,11 +13,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Install Clang, LLD, and Blood v0.0.23
+      - name: Install Clang, LLD, and Blood v0.0.26
         run: |
           sudo apt-get update && sudo apt-get install -y clang lld
           mkdir -p "$HOME/.blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
           echo "$HOME/.blood" >> $GITHUB_PATH
           "$HOME/.blood/blood" --version
@@ -37,10 +37,10 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood v0.0.23 (macOS arm64)
+      - name: Install Blood v0.0.26 (macOS arm64)
         run: |
           mkdir -p "$HOME/.blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz" -o /tmp/blood.tar.gz
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz" -o /tmp/blood.tar.gz
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
           echo "$HOME/.blood" >> $GITHUB_PATH
           "$HOME/.blood/blood" --version

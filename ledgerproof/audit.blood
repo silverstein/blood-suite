@@ -3,6 +3,8 @@ namespace ledgerproof
 // SEC EDGAR EFM & FASB Data Quality Committee (DQC) Financial Arithmetic & Sign Auditor (`caps: []`).
 // Zero floating-point drift: every balance sheet, income statement, cash flow, and cross-statement
 // reconciliation runs in exact signed integer cents (`i64`).
+//
+// v0.2: Full multi-context & dimensional-segment resolution for real SEC EDGAR 10-K/10-Q iXBRL filings.
 
 @derive(std.Json)
 pub struct AuditFinding {
@@ -36,6 +38,8 @@ pub struct AuditReport {
     pub cik: str
     pub form: str
     pub period: str
+    pub contexts_parsed: u64
+    pub consolidated_contexts: u64
     pub facts_parsed: u64
     pub rules_evaluated: u64
     pub error_count: u64
@@ -64,7 +68,7 @@ pub fn list_dqc_rules() -> Vec<DqcRuleSpec> {
         DqcRuleSpec { rule_id: "EFM-IS-004", category: "EPS Arithmetic", severity: "ERROR", description: "Basic EPS * Basic Weighted Average Shares reconciles with NetIncomeLoss within $0.01/share rounding" },
         DqcRuleSpec { rule_id: "EFM-CF-001", category: "Cash Flow", severity: "ERROR", description: "NetChangeInCash == OperatingCashFlow + InvestingCashFlow + FinancingCashFlow + FxEffectOnCash" },
         DqcRuleSpec { rule_id: "EFM-CF-002", category: "Cash Flow", severity: "ERROR", description: "Cash roll-forward: EndingCash == BeginningCash + NetChangeInCash" },
-        DqcRuleSpec { rule_id: "EFM-XST-001", category: "Cross-Statement", severity: "ERROR", description: "Cash Flow EndingCash ties out exactly to Balance Sheet CashAndCashEquivalents" },
+        DqcRuleSpec { rule_id: "EFM-XST-001", category: "Cross-Statement", severity: "ERROR", description: "Cash Flow EndingCash ties out exactly to Balance Sheet CashAndCashEquivalents (warns if restricted cash accounts for positive excess)" },
         DqcRuleSpec { rule_id: "EFM-XST-002", category: "Cross-Statement", severity: "ERROR", description: "Cash Flow NetIncomeLoss ties out exactly to Income Statement NetIncomeLoss" },
         DqcRuleSpec { rule_id: "DQC-0015-01", category: "Sign & Bounds", severity: "ERROR", description: "Assets must be non-negative" },
         DqcRuleSpec { rule_id: "DQC-0015-02", category: "Sign & Bounds", severity: "ERROR", description: "AssetsCurrent must be non-negative" },
@@ -102,6 +106,39 @@ fn find_fact_in_stmt(facts: [FilingFact], canonical: str, stmt_hint: str) -> Opt
     .None
 }
 
+fn find_instant_fact(facts: [FilingFact], canonical: str, end_date: str) -> Option<i64> {
+    for i in 0..facts.len {
+        let f = facts[i]
+        if !f.is_dimensional && f.is_instant && f.canonical == canonical && f.end_date == end_date {
+            return .Some(f.cents)
+        }
+    }
+    .None
+}
+
+fn find_duration_fact(facts: [FilingFact], canonical: str, start_date: str, end_date: str) -> Option<i64> {
+    for i in 0..facts.len {
+        let f = facts[i]
+        if !f.is_dimensional && !f.is_instant && f.canonical == canonical && f.start_date == start_date && f.end_date == end_date {
+            return .Some(f.cents)
+        }
+    }
+    .None
+}
+
+fn find_ending_cash_tag(facts: [FilingFact], end_date: str, has_contexts: bool) -> (Option<i64>, bool) {
+    for i in 0..facts.len {
+        let f = facts[i]
+        if f.canonical != "EndingCash" { continue }
+        if has_contexts {
+            if f.is_dimensional || !f.is_instant || f.end_date != end_date { continue }
+        }
+        let is_restr = ascii_lower_lp(f.tag).contains("restrictedcash")
+        return (.Some(f.cents), is_restr)
+    }
+    (.None, false)
+}
+
 fn opt_usd(v: Option<i64>) -> str {
     match v {
         .Some(c) => format_usd_exact(c)
@@ -127,37 +164,115 @@ pub fn audit_filing_text(raw: str) -> AuditReport {
     }
 
     let fv = parsed.facts.view_of()
-    let assets = find_fact(fv, "Assets")
-    let assets_cur = find_fact(fv, "AssetsCurrent")
-    let assets_non = find_fact(fv, "AssetsNoncurrent")
-    let cash = find_fact(fv, "CashAndCashEquivalents")
-    let liab = find_fact(fv, "Liabilities")
-    let liab_cur = find_fact(fv, "LiabilitiesCurrent")
-    let liab_non = find_fact(fv, "LiabilitiesNoncurrent")
-    let eq = find_fact(fv, "StockholdersEquity")
-    let liab_eq = find_fact(fv, "LiabilitiesAndStockholdersEquity")
+    let has_ctx = parsed.contexts_parsed > 0u64
 
-    let rev = find_fact(fv, "Revenues")
-    let cor = find_fact(fv, "CostOfRevenue")
-    let gp = find_fact(fv, "GrossProfit")
-    let opex = find_fact(fv, "OperatingExpenses")
-    let opin = find_fact(fv, "OperatingIncomeLoss")
-    let pre_tax = find_fact(fv, "IncomeBeforeTaxes")
-    let tax = find_fact(fv, "IncomeTaxExpenseBenefit")
-    let ni = find_fact(fv, "NetIncomeLoss")
+    // Resolve primary consolidated reporting duration & balance-sheet instant when contexts exist
+    let primary_start = ""
+    let primary_end = ""
+    let bs_end = ""
+    let open_end = ""
+    let report_period = parsed.period.clone()
 
-    let op_cf = find_fact(fv, "OperatingCashFlow")
-    let inv_cf = find_fact(fv, "InvestingCashFlow")
-    let fin_cf = find_fact(fv, "FinancingCashFlow")
-    let fx_cf = find_fact(fv, "FxEffectOnCash")
-    let net_chg = find_fact(fv, "NetChangeInCash")
-    let beg_cash = find_fact(fv, "BeginningCash")
-    let end_cash = find_fact(fv, "EndingCash")
+    if has_ctx {
+        // 1. Primary duration context: latest end_date among consolidated Revenues/NetIncomeLoss/OperatingCashFlow;
+        //    on tie, pick earliest start_date (full fiscal year over single quarter).
+        for i in 0..fv.len {
+            let f = fv[i]
+            if f.is_dimensional || f.is_instant || f.end_date.is_empty() { continue }
+            if f.canonical != "Revenues" && f.canonical != "NetIncomeLoss" && f.canonical != "OperatingCashFlow" { continue }
+            if primary_end.is_empty()
+                || f.end_date > primary_end
+                || (f.end_date == primary_end && f.start_date < primary_start)
+            {
+                primary_end = f.end_date.clone()
+                primary_start = f.start_date.clone()
+            }
+        }
+        // 2. Primary balance-sheet instant: exact match on primary_end, else latest consolidated instant with Assets.
+        if !primary_end.is_empty() {
+            for i in 0..fv.len {
+                let f = fv[i]
+                if !f.is_dimensional && f.is_instant && f.canonical == "Assets" && f.end_date == primary_end {
+                    bs_end = f.end_date.clone()
+                    break
+                }
+            }
+        }
+        if bs_end.is_empty() {
+            for i in 0..fv.len {
+                let f = fv[i]
+                if !f.is_dimensional && f.is_instant && f.canonical == "Assets" && !f.end_date.is_empty() {
+                    if bs_end.is_empty() || f.end_date > bs_end {
+                        bs_end = f.end_date.clone()
+                    }
+                }
+            }
+        }
+        // 3. Prior-period opening instant for BeginningCash: latest consolidated instant <= primary_start.
+        if !primary_start.is_empty() {
+            for i in 0..fv.len {
+                let f = fv[i]
+                if !f.is_dimensional && f.is_instant && !f.end_date.is_empty() && f.end_date <= primary_start {
+                    if f.canonical == "EndingCash" || f.canonical == "CashAndCashEquivalents" || f.canonical == "Assets" {
+                        if open_end.is_empty() || f.end_date > open_end {
+                            open_end = f.end_date.clone()
+                        }
+                    }
+                }
+            }
+        }
+        if !primary_start.is_empty() && !primary_end.is_empty() {
+            report_period = "${primary_start}..${primary_end}"
+        } else if !bs_end.is_empty() {
+            report_period = bs_end.clone()
+        }
+    }
 
-    let eps_basic = find_fact(fv, "EarningsPerShareBasic")
-    let eps_dil = find_fact(fv, "EarningsPerShareDiluted")
-    let sh_basic = find_fact(fv, "WeightedAverageSharesBasic")
-    let sh_dil = find_fact(fv, "WeightedAverageSharesDiluted")
+    let use_ctx_bs = has_ctx && !bs_end.is_empty()
+    let use_ctx_dur = has_ctx && !primary_end.is_empty()
+
+    let assets = if use_ctx_bs { find_instant_fact(fv, "Assets", bs_end) } else { find_fact(fv, "Assets") }
+    let assets_cur = if use_ctx_bs { find_instant_fact(fv, "AssetsCurrent", bs_end) } else { find_fact(fv, "AssetsCurrent") }
+    let assets_non = if use_ctx_bs { find_instant_fact(fv, "AssetsNoncurrent", bs_end) } else { find_fact(fv, "AssetsNoncurrent") }
+    let cash = if use_ctx_bs { find_instant_fact(fv, "CashAndCashEquivalents", bs_end) } else { find_fact(fv, "CashAndCashEquivalents") }
+    let liab = if use_ctx_bs { find_instant_fact(fv, "Liabilities", bs_end) } else { find_fact(fv, "Liabilities") }
+    let liab_cur = if use_ctx_bs { find_instant_fact(fv, "LiabilitiesCurrent", bs_end) } else { find_fact(fv, "LiabilitiesCurrent") }
+    let liab_non = if use_ctx_bs { find_instant_fact(fv, "LiabilitiesNoncurrent", bs_end) } else { find_fact(fv, "LiabilitiesNoncurrent") }
+    let eq = if use_ctx_bs { find_instant_fact(fv, "StockholdersEquity", bs_end) } else { find_fact(fv, "StockholdersEquity") }
+    let liab_eq = if use_ctx_bs { find_instant_fact(fv, "LiabilitiesAndStockholdersEquity", bs_end) } else { find_fact(fv, "LiabilitiesAndStockholdersEquity") }
+
+    let rev = if use_ctx_dur { find_duration_fact(fv, "Revenues", primary_start, primary_end) } else { find_fact(fv, "Revenues") }
+    let cor = if use_ctx_dur { find_duration_fact(fv, "CostOfRevenue", primary_start, primary_end) } else { find_fact(fv, "CostOfRevenue") }
+    let gp = if use_ctx_dur { find_duration_fact(fv, "GrossProfit", primary_start, primary_end) } else { find_fact(fv, "GrossProfit") }
+    let opex = if use_ctx_dur { find_duration_fact(fv, "OperatingExpenses", primary_start, primary_end) } else { find_fact(fv, "OperatingExpenses") }
+    let opin = if use_ctx_dur { find_duration_fact(fv, "OperatingIncomeLoss", primary_start, primary_end) } else { find_fact(fv, "OperatingIncomeLoss") }
+    let pre_tax = if use_ctx_dur { find_duration_fact(fv, "IncomeBeforeTaxes", primary_start, primary_end) } else { find_fact(fv, "IncomeBeforeTaxes") }
+    let tax = if use_ctx_dur { find_duration_fact(fv, "IncomeTaxExpenseBenefit", primary_start, primary_end) } else { find_fact(fv, "IncomeTaxExpenseBenefit") }
+    let ni = if use_ctx_dur { find_duration_fact(fv, "NetIncomeLoss", primary_start, primary_end) } else { find_fact(fv, "NetIncomeLoss") }
+
+    let op_cf = if use_ctx_dur { find_duration_fact(fv, "OperatingCashFlow", primary_start, primary_end) } else { find_fact(fv, "OperatingCashFlow") }
+    let inv_cf = if use_ctx_dur { find_duration_fact(fv, "InvestingCashFlow", primary_start, primary_end) } else { find_fact(fv, "InvestingCashFlow") }
+    let fin_cf = if use_ctx_dur { find_duration_fact(fv, "FinancingCashFlow", primary_start, primary_end) } else { find_fact(fv, "FinancingCashFlow") }
+    let fx_cf = if use_ctx_dur { find_duration_fact(fv, "FxEffectOnCash", primary_start, primary_end) } else { find_fact(fv, "FxEffectOnCash") }
+    let net_chg = if use_ctx_dur { find_duration_fact(fv, "NetChangeInCash", primary_start, primary_end) } else { find_fact(fv, "NetChangeInCash") }
+
+    let (end_cash, end_cash_is_restricted) = find_ending_cash_tag(fv, bs_end, use_ctx_bs)
+    let beg_cash = if has_ctx && !open_end.is_empty() {
+        let explicit_beg = find_duration_fact(fv, "BeginningCash", primary_start, primary_end)
+        if explicit_beg is .Some(_) {
+            explicit_beg
+        } else {
+            let open_rc = find_instant_fact(fv, "EndingCash", open_end)
+            if open_rc is .Some(_) { open_rc } else { find_instant_fact(fv, "CashAndCashEquivalents", open_end) }
+        }
+    } else {
+        find_fact(fv, "BeginningCash")
+    }
+
+    let eps_basic = if use_ctx_dur { find_duration_fact(fv, "EarningsPerShareBasic", primary_start, primary_end) } else { find_fact(fv, "EarningsPerShareBasic") }
+    let eps_dil = if use_ctx_dur { find_duration_fact(fv, "EarningsPerShareDiluted", primary_start, primary_end) } else { find_fact(fv, "EarningsPerShareDiluted") }
+    let sh_basic = if use_ctx_dur { find_duration_fact(fv, "WeightedAverageSharesBasic", primary_start, primary_end) } else { find_fact(fv, "WeightedAverageSharesBasic") }
+    let sh_dil = if use_ctx_dur { find_duration_fact(fv, "WeightedAverageSharesDiluted", primary_start, primary_end) } else { find_fact(fv, "WeightedAverageSharesDiluted") }
 
     let bs_balanced = true
     let cf_balanced = true
@@ -275,11 +390,9 @@ pub fn audit_filing_text(raw: str) -> AuditReport {
     }
     if eps_basic is .Some(eb) && sh_basic is .Some(sb) && ni is .Some(n) && sb > 0 {
         rules_eval += 1
-        // sb is shares * 100, eb is cents/share -> (sb / 100) * eb = implied NetIncome in cents
         let shares = sb / 100i64
         let implied_ni_cents = shares * eb
         let diff = if implied_ni_cents > n { implied_ni_cents - n } else { n - implied_ni_cents }
-        // Allow $0.01/share EPS rounding tolerance: 1 cent * shares
         let tol = shares + 100i64
         if diff > tol {
             findings.push(AuditFinding {
@@ -331,16 +444,28 @@ pub fn audit_filing_text(raw: str) -> AuditReport {
     if cash is .Some(bs_cash) && end_cash is .Some(cf_end) {
         rules_eval += 1
         if bs_cash != cf_end {
-            cf_balanced = false
-            findings.push(AuditFinding {
-                severity: "ERROR"
-                rule_id: "EFM-XST-001"
-                category: "Cross-Statement"
-                message: "Cross-statement break: Cash Flow EndingCash does not equal Balance Sheet CashAndCashEquivalents"
-                expected: format_usd_exact(bs_cash)
-                actual: format_usd_exact(cf_end)
-                delta: format_usd_exact(cf_end - bs_cash)
-            })
+            if end_cash_is_restricted && cf_end > bs_cash {
+                findings.push(AuditFinding {
+                    severity: "WARN"
+                    rule_id: "EFM-XST-001"
+                    category: "Cross-Statement"
+                    message: "Cash Flow EndingCash (includes restricted cash) exceeds Balance Sheet unrestricted CashAndCashEquivalents; verify restricted cash disclosure"
+                    expected: format_usd_exact(bs_cash)
+                    actual: format_usd_exact(cf_end)
+                    delta: format_usd_exact(cf_end - bs_cash)
+                })
+            } else {
+                cf_balanced = false
+                findings.push(AuditFinding {
+                    severity: "ERROR"
+                    rule_id: "EFM-XST-001"
+                    category: "Cross-Statement"
+                    message: "Cross-statement break: Cash Flow EndingCash does not equal Balance Sheet CashAndCashEquivalents"
+                    expected: format_usd_exact(bs_cash)
+                    actual: format_usd_exact(cf_end)
+                    delta: format_usd_exact(cf_end - bs_cash)
+                })
+            }
         }
     }
     let ni_is = find_fact_in_stmt(fv, "NetIncomeLoss", "income")
@@ -474,7 +599,9 @@ pub fn audit_filing_text(raw: str) -> AuditReport {
         entity: parsed.entity
         cik: parsed.cik
         form: parsed.form
-        period: parsed.period
+        period: report_period
+        contexts_parsed: parsed.contexts_parsed
+        consolidated_contexts: parsed.consolidated_contexts
         facts_parsed: parsed.facts.len()
         rules_evaluated: rules_eval
         error_count: err_count

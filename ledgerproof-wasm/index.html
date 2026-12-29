@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0e14" />
-  <title>LedgerProof WASM - Zero-MNPI SEC EDGAR iXBRL &amp; XBRL Verifier</title>
+  <title>LedgerProof WASM v0.2 - Zero-MNPI SEC EDGAR iXBRL &amp; XBRL Verifier</title>
   <style>
     :root {
       --bg: #0b0e14;
@@ -149,10 +149,10 @@
     <header class="topbar">
       <div class="brand">
         <div class="brand-row">
-          <h1>LedgerProof WASM <span class="ver">v0.1</span></h1>
+          <h1>LedgerProof WASM <span class="ver">v0.2</span></h1>
           <span class="pill info" id="wasmMeta">Blood wasm32 &bull; Loading...</span>
         </div>
-        <div class="sub">Zero-MNPI SEC EDGAR Inline XBRL (iXBRL), XBRL XML, Filing JSON, and CSV Financial Statement Verifier. 26 SEC EFM &amp; FASB DQC arithmetic, sign-flip, EPS, and cross-statement rules in exact integer cents.</div>
+        <div class="sub">Zero-MNPI SEC EDGAR Inline XBRL (iXBRL), XBRL XML, Filing JSON, and CSV Financial Statement Verifier. Parses multi-MB 10-K filings with <code>&lt;xbrli:context&gt;</code> &amp; dimensional segment filtering and 26 exact-cent EFM &amp; FASB DQC checks.</div>
       </div>
       <div>
         <span class="pill ok"><span class="dot"></span>Zero MNPI Upload &bull; 100% Local</span>
@@ -161,7 +161,8 @@
 
     <div class="presets">
       <span class="presets-label">Try filing:</span>
-      <button class="chip active" id="sBrokenS1">Pre-IPO S-1 Draft (6 Defects)</button>
+      <button class="chip active" id="sBrokenS1">Pre-IPO S-1 Draft (7 Defects)</button>
+      <button class="chip" id="sApple10K">Apple FY2026 10-K (Real EDGAR w/ Segments)</button>
       <button class="chip" id="sClean10K">Clean 10-K (Apex Semi iXBRL)</button>
       <button class="chip" id="sDriftJson">$0.01 Balance Sheet Drift (JSON)</button>
       <button class="chip" id="sCsv">Quick CFO Trial Balance (CSV)</button>
@@ -247,7 +248,7 @@
       const ks = document.getElementById('kStatus');
       ks.textContent = rep.ok ? 'PASS' : 'REJECTED';
       ks.className = 'kpi-val ' + (rep.ok ? 'ok' : 'bad');
-      document.getElementById('kFmt').textContent = rep.format;
+      document.getElementById('kFmt').textContent = rep.contexts_parsed > 0 ? `${rep.format} (${rep.consolidated_contexts}/${rep.contexts_parsed} ctx)` : rep.format;
       document.getElementById('kFacts').textContent = rep.facts_parsed;
       document.getElementById('kRules').textContent = rep.rules_evaluated;
       document.getElementById('kTime').textContent = `${lastMs} ms`;
@@ -285,8 +286,75 @@
       }
     }
 
-    const chips = ['sBrokenS1', 'sClean10K', 'sDriftJson', 'sCsv'];
+    const chips = ['sBrokenS1', 'sApple10K', 'sClean10K', 'sDriftJson', 'sCsv'];
     const setActive = (id) => chips.forEach(c => document.getElementById(c).classList.toggle('active', c === id));
+
+    document.getElementById('sApple10K').onclick = () => {
+      setActive('sApple10K');
+      inEl.value = `<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:xbrldi="http://xbrl.org/2006/xbrldi">
+<body>
+<ix:header><ix:resources>
+  <xbrli:context id="c-seg">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000320193</xbrli:identifier>
+      <xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">aapl:AmericasSegmentMember</xbrldi:explicitMember></xbrli:segment>
+    </xbrli:entity>
+    <xbrli:period><xbrli:startDate>2025-09-28</xbrli:startDate><xbrli:endDate>2026-09-26</xbrli:endDate></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c-1">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000320193</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:startDate>2025-09-28</xbrli:startDate><xbrli:endDate>2026-09-26</xbrli:endDate></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c-17">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000320193</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:startDate>2024-09-29</xbrli:startDate><xbrli:endDate>2025-09-27</xbrli:endDate></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c-19">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000320193</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:instant>2026-09-26</xbrli:instant></xbrli:period>
+  </xbrli:context>
+  <xbrli:context id="c-20">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000320193</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:instant>2025-09-27</xbrli:instant></xbrli:period>
+  </xbrli:context>
+</ix:resources></ix:header>
+  <ix:nonNumeric name="dei:EntityRegistrantName" contextRef="c-1">Apple Inc.</ix:nonNumeric>
+  <ix:nonNumeric name="dei:DocumentType" contextRef="c-1">10-K</ix:nonNumeric>
+  <!-- Segment revenue appears first; automatically filtered out by dimensional check -->
+  <ix:nonFraction name="us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax" contextRef="c-seg" scale="6">200,000</ix:nonFraction>
+  <!-- Prior year FY2025 comparative context -->
+  <ix:nonFraction name="us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax" contextRef="c-17" scale="6">416,161</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents" contextRef="c-20" scale="6">35,934</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Assets" contextRef="c-20" scale="6">359,241</ix:nonFraction>
+  <!-- Real Apple FY2026 10-K (accn 0000320193-26-000026) consolidated facts in millions -->
+  <ix:nonFraction name="us-gaap:CashAndCashEquivalentsAtCarryingValue" contextRef="c-19" scale="6">36,305</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents" contextRef="c-19" scale="6">36,305</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsCurrent" contextRef="c-19" scale="6">173,857</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:AssetsNoncurrent" contextRef="c-19" scale="6">230,691</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Assets" contextRef="c-19" scale="6">404,548</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesCurrent" contextRef="c-19" scale="6">169,915</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:LiabilitiesNoncurrent" contextRef="c-19" scale="6">122,540</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:Liabilities" contextRef="c-19" scale="6">292,455</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:StockholdersEquity" contextRef="c-19" scale="6">112,093</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax" contextRef="c-1" scale="6">478,834</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CostOfGoodsAndServicesSold" contextRef="c-1" scale="6">245,232</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:GrossProfit" contextRef="c-1" scale="6">233,602</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:OperatingExpenses" contextRef="c-1" scale="6">75,539</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:OperatingIncomeLoss" contextRef="c-1" scale="6">158,063</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest" contextRef="c-1" scale="6">159,237</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:IncomeTaxExpenseBenefit" contextRef="c-1" scale="6">27,062</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetIncomeLoss" contextRef="c-1" scale="6">132,175</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfSharesOutstandingBasic" contextRef="c-1" scale="3">14,661,935</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding" contextRef="c-1" scale="3">14,720,306</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareBasic" contextRef="c-1" scale="0">9.01</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:EarningsPerShareDiluted" contextRef="c-1" scale="0">8.98</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInOperatingActivities" contextRef="c-1" scale="6">145,097</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInInvestingActivities" contextRef="c-1" scale="6" sign="-">17,280</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:NetCashProvidedByUsedInFinancingActivities" contextRef="c-1" scale="6" sign="-">127,446</ix:nonFraction>
+  <ix:nonFraction name="us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsPeriodIncreaseDecreaseIncludingExchangeRateEffect" contextRef="c-1" scale="6">371</ix:nonFraction>
+</body>
+</html>`;
+      runAudit();
+    };
 
     document.getElementById('sBrokenS1').onclick = () => {
       setActive('sBrokenS1');

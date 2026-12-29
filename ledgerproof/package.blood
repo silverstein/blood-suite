@@ -1,6 +1,6 @@
 Package {
     name: "ledgerproof"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "ledgerproof.main"
     // Compile-time air-gap: zero .Net, zero .Process. Pre-release 10-K / S-1 MNPI can never leave the machine.
     caps: [.Fs, .Stdio, .Env]
